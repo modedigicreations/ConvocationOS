@@ -8,6 +8,7 @@ import {
   Module,
   NotFoundException,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Req,
@@ -281,8 +282,14 @@ export class OrganisationController {
         'SELECT category FROM venues WHERE id = $1 AND tenant_id = $2',
         [input.venueId, p.tenantId]
       );
-      if (venueRes.rowCount === 0) {
+      const parentVenue = venueRes.rows[0];
+      if (!parentVenue) {
         throw new NotFoundException('Parent venue not found');
+      }
+      if (parentVenue.category !== 'HOSTEL' && parentVenue.category !== 'CAMP') {
+        throw new BadRequestException(
+          `Hostel rooms can only be attached to HOSTEL or CAMP facilities (got ${parentVenue.category})`
+        );
       }
       await client.query(
         `INSERT INTO hostel_rooms (id, tenant_id, venue_id, room_label, gender_allocation, bed_capacity, is_accessible)
@@ -545,7 +552,7 @@ export class OrganisationController {
   @RequirePermission('event:manage')
   @Post('events/:eventId/sessions')
   async createSession(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -559,6 +566,13 @@ export class OrganisationController {
       ]);
       if (ev.rowCount === 0) {
         throw new NotFoundException('Event not found');
+      }
+      const linkedVenue = await client.query(
+        'SELECT 1 FROM event_venues WHERE tenant_id = $1 AND event_id = $2 AND venue_id = $3',
+        [p.tenantId, eventId, input.venueId]
+      );
+      if (linkedVenue.rowCount === 0) {
+        throw new BadRequestException('Venue is not linked to this convention event');
       }
       await client.query(
         `INSERT INTO event_sessions (
@@ -582,9 +596,19 @@ export class OrganisationController {
   }
 
   @Get('events/:eventId/sessions')
-  async listSessions(@Param('eventId') eventId: string, @Req() req: AuthenticatedRequest) {
+  async listSessions(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Req() req: AuthenticatedRequest
+  ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      const ev = await client.query('SELECT 1 FROM events WHERE id = $1 AND tenant_id = $2', [
+        eventId,
+        p.tenantId
+      ]);
+      if (ev.rowCount === 0) {
+        throw new NotFoundException('Event not found');
+      }
       const res = await client.query<{
         id: string;
         venue_id: string;
@@ -621,7 +645,7 @@ export class OrganisationController {
   @RequirePermission('event:duplicate')
   @Post('events/:eventId/duplicate')
   async duplicateEvent(
-    @Param('eventId') sourceEventId: string,
+    @Param('eventId', ParseUUIDPipe) sourceEventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {

@@ -3,6 +3,7 @@ import {
   Body,
   ConflictException,
   Controller,
+  ForbiddenException,
   Get,
   Inject,
   Module,
@@ -20,6 +21,7 @@ import {
   LoginSchema,
   MintStepUpTokenSchema,
   RefreshTokenSchema,
+  SetupTotpRequestSchema,
   VerifyTotpSetupSchema,
   type DepartmentCode,
   type DepartmentRole,
@@ -398,16 +400,60 @@ export class AuthController {
 
   @UseGuards(ConvocationAuthGuard)
   @Post('mfa/setup')
-  async setupTotp(@Req() req: AuthenticatedRequest) {
+  async setupTotp(@Body() rawBody: unknown, @Req() req: AuthenticatedRequest) {
     const p = req.principal!;
+    const input = parseOrBadRequest(SetupTotpRequestSchema, rawBody ?? {});
     const secretBase32 = generateTotpSecretBase32();
     const cipher = this.crypto.wrapRootSecret(secretBase32, `totp:${p.userId}`);
 
     await this.database.db.withAuthSystemContext(p.tenantId, async (client) => {
-      await client.query(
-        `UPDATE users SET totp_secret_ciphertext = $1, totp_enabled = false WHERE id = $2 AND tenant_id = $3`,
-        [cipher, p.userId, p.tenantId]
+      const existingRes = await client.query<{
+        totp_enabled: boolean;
+        totp_secret_ciphertext: string | null;
+        last_totp_step: string | null;
+      }>(
+        `SELECT totp_enabled, totp_secret_ciphertext, last_totp_step
+         FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
+        [p.userId, p.tenantId]
       );
+      const existing = existingRes.rows[0];
+      let nextLastStep: number | null =
+        existing?.last_totp_step !== null && existing?.last_totp_step !== undefined
+          ? Number(existing.last_totp_step)
+          : null;
+
+      if (existing?.totp_enabled) {
+        if (!input.currentTotpCode || !existing.totp_secret_ciphertext) {
+          throw new ForbiddenException(
+            'TOTP MFA is already enabled; provide currentTotpCode to rotate authenticator secret'
+          );
+        }
+        const currentSecret = this.crypto.unwrapRootSecret(
+          existing.totp_secret_ciphertext,
+          `totp:${p.userId}`
+        );
+        const check = verifyTotpCodeWithStep(currentSecret, input.currentTotpCode, nextLastStep);
+        if (!check.valid) {
+          throw new UnauthorizedException('Invalid or already-used currentTotpCode');
+        }
+        nextLastStep = check.matchedStep;
+      }
+
+      await client.query(
+        `UPDATE users
+         SET totp_secret_ciphertext = $1, totp_enabled = false, last_totp_step = $2
+         WHERE id = $3 AND tenant_id = $4`,
+        [cipher, nextLastStep, p.userId, p.tenantId]
+      );
+
+      await this.audit.append(client, {
+        tenantId: p.tenantId,
+        actorUserId: p.userId,
+        action: 'TOTP_MFA_SETUP_INITIATED',
+        targetType: 'user',
+        targetId: p.userId,
+        metadata: { rotatedFromActiveMfa: Boolean(existing?.totp_enabled) }
+      });
     });
 
     return {
@@ -524,6 +570,9 @@ export class AuthController {
   async createStaff(@Body() rawBody: unknown, @Req() req: AuthenticatedRequest) {
     const p = req.principal!;
     const input = parseOrBadRequest(CreateStaffUserSchema, rawBody);
+    if (input.orgRole === 'ORG_OWNER' && p.orgRole !== 'ORG_OWNER') {
+      throw new ForbiddenException('Only an ORG_OWNER can provision another ORG_OWNER account');
+    }
     const passwordHash = hashPassword(input.password);
     const newUserId = randomUUID();
 

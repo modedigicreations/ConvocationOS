@@ -740,6 +740,13 @@ test('ConvocationOS End-to-End Adversarial Security, Department Privacy RLS & Of
     const mutMealGate1 = randomUUID();
     const mutMealGate2DoubleDip = randomUUID();
     const mutOfflineIncident = randomUUID();
+    const mutFutureClockSkew = randomUUID();
+
+    const tMinus5m = new Date(Date.now() - 5 * 60_000).toISOString();
+    const tMinus4m = new Date(Date.now() - 4 * 60_000).toISOString();
+    const tMinus3m = new Date(Date.now() - 3 * 60_000).toISOString();
+    const tMinus2m = new Date(Date.now() - 2 * 60_000).toISOString();
+    const tPlus2h = new Date(Date.now() + 2 * 3600_000).toISOString();
 
     const syncPayload = {
       mutations: [
@@ -747,7 +754,7 @@ test('ConvocationOS End-to-End Adversarial Security, Department Privacy RLS & Of
           clientMutationId: mutValidCheckin,
           mutationType: 'ATTENDANCE_CHECKIN',
           deviceLabel: 'Gate-1-Offline-Scanner',
-          clientRecordedAt: '2026-12-18T18:05:00.000Z',
+          clientRecordedAt: tMinus5m,
           qrToken: esther.qrToken,
           sessionId: session1Id,
           venueId: mainAuditoriumId,
@@ -757,7 +764,7 @@ test('ConvocationOS End-to-End Adversarial Security, Department Privacy RLS & Of
           clientMutationId: mutForgedCheckin,
           mutationType: 'ATTENDANCE_CHECKIN',
           deviceLabel: 'Gate-1-Offline-Scanner',
-          clientRecordedAt: '2026-12-18T18:06:00.000Z',
+          clientRecordedAt: tMinus4m,
           qrToken: forgedToken,
           sessionId: session1Id,
           venueId: mainAuditoriumId,
@@ -767,7 +774,7 @@ test('ConvocationOS End-to-End Adversarial Security, Department Privacy RLS & Of
           clientMutationId: mutMealGate1,
           mutationType: 'WELFARE_DISTRIBUTION',
           deviceLabel: 'Dining-Station-A',
-          clientRecordedAt: '2026-12-18T21:35:00.000Z',
+          clientRecordedAt: tMinus3m,
           inventoryItemId: mealItemId,
           qrToken: esther.qrToken,
           distributionWindow: 'DAY1_DINNER',
@@ -778,7 +785,7 @@ test('ConvocationOS End-to-End Adversarial Security, Department Privacy RLS & Of
           clientMutationId: mutMealGate2DoubleDip,
           mutationType: 'WELFARE_DISTRIBUTION',
           deviceLabel: 'Dining-Station-B',
-          clientRecordedAt: '2026-12-18T21:40:00.000Z',
+          clientRecordedAt: tMinus2m,
           inventoryItemId: mealItemId,
           qrToken: esther.qrToken,
           distributionWindow: 'DAY1_DINNER',
@@ -789,12 +796,22 @@ test('ConvocationOS End-to-End Adversarial Security, Department Privacy RLS & Of
           clientMutationId: mutOfflineIncident,
           mutationType: 'FIELD_INCIDENT_LOG',
           deviceLabel: 'Marshal-Handheld-03',
-          clientRecordedAt: '2026-12-18T20:10:00.000Z',
+          clientRecordedAt: tMinus2m,
           category: 'POWER_UTILITY',
           severity: 'MEDIUM',
           venueId: mainAuditoriumId,
           title: 'Overflow Tent Lighting Flicker',
           operationalSummary: 'Switched to backup generator line B within 40 seconds'
+        },
+        {
+          clientMutationId: mutFutureClockSkew,
+          mutationType: 'ATTENDANCE_CHECKIN',
+          deviceLabel: 'Tampered-Clock-Scanner',
+          clientRecordedAt: tPlus2h,
+          qrToken: groupDelegates[1].qrToken,
+          sessionId: session1Id,
+          venueId: mainAuditoriumId,
+          gateLabel: 'NORTH-GATE-1'
         }
       ]
     };
@@ -813,6 +830,7 @@ test('ConvocationOS End-to-End Adversarial Security, Department Privacy RLS & Of
     assert.equal(outcomes[mutMealGate1], 'APPLIED');
     assert.equal(outcomes[mutMealGate2DoubleDip], 'CONFLICT_DUPLICATE');
     assert.equal(outcomes[mutOfflineIncident], 'APPLIED');
+    assert.equal(outcomes[mutFutureClockSkew], 'REJECTED_STOCK_OR_RULE');
 
     // Replay exact same batch -> strictly IDEMPOTENT_REPLAY without altering stock
     const sync2 = await jsonReq(baseUrl, `/api/v1/events/${eventA.id}/offline/sync`, {
@@ -1067,5 +1085,283 @@ test('ConvocationOS End-to-End Adversarial Security, Department Privacy RLS & Of
       () => rawAppPool.query('DELETE FROM offline_sync_receipts'),
       /permission denied/i
     );
+  });
+
+  // ==========================================================================
+  // 7. Post-Audit Hardening Regressions (MFA Overwrite, Role Escalation, VIP Offline/Welfare Bypass, FK IDORs & Ceilings)
+  // ==========================================================================
+  await t.test('7. Security audit regressions: active MFA overwrite block, ORG_ADMIN role escalation block, unapproved VIP offline/welfare/SVG block, gender/venue guards & budget ceiling', async () => {
+    // 7a. Active TOTP MFA cannot be overwritten/disabled via /mfa/setup without currentTotpCode
+    const hijackMfa = await jsonReq(baseUrl, '/api/v1/auth/mfa/setup', {
+      method: 'POST',
+      token: tenantA.accessToken,
+      body: {}
+    });
+    assert.equal(hijackMfa.status, 403);
+
+    // 7b. ORG_ADMIN cannot escalate to ORG_OWNER when creating staff
+    const createAdmin = await jsonReq(baseUrl, '/api/v1/auth/staff', {
+      method: 'POST',
+      token: tenantA.accessToken,
+      body: {
+        fullName: 'Admin Helper',
+        email: 'adminhelper@grace.org',
+        password: 'StaffStrongPassword#2026!',
+        orgRole: 'ORG_ADMIN',
+        departmentMemberships: []
+      }
+    });
+    assert.equal(createAdmin.status, 201);
+    const adminLogin = await jsonReq(baseUrl, '/api/v1/auth/login', {
+      method: 'POST',
+      body: {
+        organisationSlug: 'grace-convocation',
+        email: 'adminhelper@grace.org',
+        password: 'StaffStrongPassword#2026!'
+      }
+    });
+    assert.equal(adminLogin.status, 201);
+
+    const escalateAttempt = await jsonReq(baseUrl, '/api/v1/auth/staff', {
+      method: 'POST',
+      token: adminLogin.data.accessToken,
+      body: {
+        fullName: 'Rogue Owner',
+        email: 'rogueowner@grace.org',
+        password: 'StaffStrongPassword#2026!',
+        orgRole: 'ORG_OWNER',
+        departmentMemberships: []
+      }
+    });
+    assert.equal(escalateAttempt.status, 403);
+
+    // 7c. Unapproved self-registered VIP is blocked across printable SVG, online welfare, and offline sync!
+    const unapprovedVip = await jsonReq(
+      baseUrl,
+      '/api/v1/public/portal/grace-convocation/holy-convocation-2026/register',
+      {
+        method: 'POST',
+        body: {
+          fullName: 'Unverified Self-Claimed VIP',
+          phone: '+2348090001234',
+          gender: 'MALE',
+          branchOrChurch: 'Unknown Branch',
+          category: 'VIP',
+          requiresAccommodation: true
+        }
+      }
+    );
+    assert.equal(unapprovedVip.status, 201);
+    assert.equal(unapprovedVip.data.accreditationStatus, 'PENDING_PROTOCOL_REVIEW');
+
+    const blockedSvg = await jsonReq(
+      baseUrl,
+      `/api/v1/events/${eventA.id}/badges/${unapprovedVip.data.badgeId}/svg`,
+      { token: protocolToken }
+    );
+    assert.equal(blockedSvg.status, 403);
+
+    const blockedWelfareOnline = await jsonReq(
+      baseUrl,
+      `/api/v1/events/${eventA.id}/welfare/distribute`,
+      {
+        method: 'POST',
+        token: welfareToken,
+        body: {
+          inventoryItemId: mealItemId,
+          qrToken: unapprovedVip.data.qrToken,
+          distributionWindow: 'DAY1_DINNER',
+          quantity: 1,
+          venueId: mainAuditoriumId
+        }
+      }
+    );
+    assert.equal(blockedWelfareOnline.status, 403);
+
+    const offlineBypassAttempt = await jsonReq(
+      baseUrl,
+      `/api/v1/events/${eventA.id}/offline/sync`,
+      {
+        method: 'POST',
+        token: tenantA.accessToken,
+        body: {
+          mutations: [
+            {
+              clientMutationId: randomUUID(),
+              mutationType: 'ATTENDANCE_CHECKIN',
+              deviceLabel: 'Rogue-Offline-Gate',
+              clientRecordedAt: new Date().toISOString(),
+              qrToken: unapprovedVip.data.qrToken,
+              sessionId: session1Id,
+              venueId: mainAuditoriumId,
+              gateLabel: 'SIDE-GATE'
+            },
+            {
+              clientMutationId: randomUUID(),
+              mutationType: 'WELFARE_DISTRIBUTION',
+              deviceLabel: 'Rogue-Offline-Dining',
+              clientRecordedAt: new Date().toISOString(),
+              inventoryItemId: mealItemId,
+              qrToken: unapprovedVip.data.qrToken,
+              distributionWindow: 'DAY1_DINNER',
+              quantity: 1,
+              venueId: mainAuditoriumId
+            },
+            {
+              clientMutationId: randomUUID(),
+              mutationType: 'ATTENDANCE_CHECKIN',
+              deviceLabel: 'Cross-Event-FK-Probe',
+              clientRecordedAt: new Date().toISOString(),
+              qrToken: groupDelegates[1].qrToken,
+              sessionId: randomUUID(),
+              venueId: mainAuditoriumId,
+              gateLabel: 'NORTH-GATE'
+            }
+          ]
+        }
+      }
+    );
+    assert.equal(offlineBypassAttempt.status, 201);
+    assert.equal(offlineBypassAttempt.data.receipts[0].outcome, 'REJECTED_REVOKED_BADGE');
+    assert.equal(offlineBypassAttempt.data.receipts[1].outcome, 'REJECTED_REVOKED_BADGE');
+    assert.equal(offlineBypassAttempt.data.receipts[2].outcome, 'REJECTED_STOCK_OR_RULE');
+
+    // 7d. Read-only EXECUTIVE_VIEWER cannot sync VOLUNTEER_SHIFT_CHECKIN offline
+    const viewerShiftSync = await jsonReq(
+      baseUrl,
+      `/api/v1/events/${eventA.id}/offline/sync`,
+      {
+        method: 'POST',
+        token: executiveViewerToken,
+        body: {
+          mutations: [
+            {
+              clientMutationId: randomUUID(),
+              mutationType: 'VOLUNTEER_SHIFT_CHECKIN',
+              deviceLabel: 'Viewer-Probe',
+              clientRecordedAt: new Date().toISOString(),
+              shiftId: randomUUID(),
+              deploymentId: randomUUID()
+            }
+          ]
+        }
+      }
+    );
+    assert.equal(viewerShiftSync.status, 403);
+
+    // 7e. Malformed UUID route param returns 400 Bad Request (not 500 PG syntax error)
+    const badUuid = await jsonReq(baseUrl, '/api/v1/events/not-a-uuid/delegates', {
+      token: tenantA.accessToken
+    });
+    assert.equal(badUuid.status, 400);
+
+    // 7f. Cannot attach hostel rooms to non-HOSTEL/CAMP venues (e.g. AUDITORIUM)
+    const badRoomVenue = await jsonReq(baseUrl, '/api/v1/org/hostel-rooms', {
+      method: 'POST',
+      token: tenantA.accessToken,
+      body: {
+        venueId: mainAuditoriumId,
+        roomLabel: 'Invalid-Auditorium-Room',
+        genderAllocation: 'MALE',
+        bedCapacity: 10
+      }
+    });
+    assert.equal(badRoomVenue.status, 400);
+
+    // 7g. Cannot allocate MALE delegate into FEMALE-only hostel room
+    const femaleRoom2 = await jsonReq(baseUrl, '/api/v1/org/hostel-rooms', {
+      method: 'POST',
+      token: tenantA.accessToken,
+      body: {
+        venueId: hostelVenueId,
+        roomLabel: 'Cedar-Female-B202',
+        genderAllocation: 'FEMALE',
+        bedCapacity: 10
+      }
+    });
+    assert.equal(femaleRoom2.status, 201);
+
+    const allAccReqs = await jsonReq(
+      baseUrl,
+      `/api/v1/events/${eventA.id}/accommodation/requests`,
+      { token: tenantA.accessToken }
+    );
+    const maleReq = allAccReqs.data.find((r) => r.delegateId === unapprovedVip.data.delegateId);
+    assert.ok(maleReq);
+    const genderMismatchAlloc = await jsonReq(
+      baseUrl,
+      `/api/v1/events/${eventA.id}/accommodation/allocate`,
+      {
+        method: 'POST',
+        token: tenantA.accessToken,
+        body: { requestId: maleReq.id, roomId: femaleRoom2.data.id }
+      }
+    );
+    assert.equal(genderMismatchAlloc.status, 400);
+
+    // 7h. Suspending a deployed volunteer auto-revokes their VOLUNTEER QR badge
+    const deps = await jsonReq(
+      baseUrl,
+      `/api/v1/events/${eventA.id}/volunteers/deployments`,
+      { token: tenantA.accessToken }
+    );
+    const gideonDep = deps.data[0];
+    assert.ok(gideonDep?.qrToken);
+
+    const suspendRes = await jsonReq(
+      baseUrl,
+      `/api/v1/volunteers/${gideonDep.volunteerId}/verify`,
+      {
+        method: 'PATCH',
+        token: tenantA.accessToken,
+        body: { verificationStatus: 'SUSPENDED', verificationNote: 'Conduct review' }
+      }
+    );
+    assert.equal(suspendRes.status, 200);
+
+    const suspendedCheckin = await jsonReq(
+      baseUrl,
+      `/api/v1/events/${eventA.id}/attendance/checkin`,
+      {
+        method: 'POST',
+        token: tenantA.accessToken,
+        body: {
+          qrToken: gideonDep.qrToken,
+          sessionId: session1Id,
+          venueId: mainAuditoriumId
+        }
+      }
+    );
+    assert.equal(suspendedCheckin.status, 403);
+
+    // 7i. Budget ceiling guard rejects expenditure exceeding remaining allocation (350,000 NGN left)
+    const budgetsList = await jsonReq(baseUrl, `/api/v1/events/${eventA.id}/budgets`, {
+      token: tenantA.accessToken
+    });
+    const overSpendAttempt = await jsonReq(
+      baseUrl,
+      `/api/v1/events/${eventA.id}/expenditures`,
+      {
+        method: 'POST',
+        token: welfareToken,
+        body: {
+          budgetLineId: budgetsList.data[0].id,
+          vendorOrPayee: 'Excess Catering Co',
+          description: 'Over-budget claim',
+          amountMinor: 400_000_00,
+          receiptReference: 'INV-OVER-999'
+        }
+      }
+    );
+    assert.equal(overSpendAttempt.status, 409);
+
+    // Re-verify audit ledger HMAC chain remains 100% intact after all audit events
+    const finalReport = await jsonReq(
+      baseUrl,
+      `/api/v1/events/${eventA.id}/executive-report`,
+      { token: executiveViewerToken }
+    );
+    assert.equal(finalReport.status, 200);
+    assert.equal(finalReport.data.auditLedgerIntegrity.chainValid, true);
   });
 });

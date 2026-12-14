@@ -6,7 +6,9 @@ import {
   resolveEffectivePermissions,
   STEP_UP_MFA_PERMISSIONS,
   OfflineSyncBatchSchema,
-  BootstrapOrganisationSchema
+  BootstrapOrganisationSchema,
+  CreateEventSchema,
+  CreateEventSessionSchema
 } from './index.js';
 
 test('Principle #4 privacy boundary: Executives do not gain raw confidential Medical or Welfare permissions', () => {
@@ -73,4 +75,25 @@ test('OfflineSyncBatchSchema validates discriminated union field mutations', () 
     ownerPassword: 'StrongPassword#2026!'
   });
   assert.equal(validOrg.success, true);
+
+  const invertedEvent = CreateEventSchema.safeParse({
+    name: 'Invalid Convention',
+    slug: 'invalid-convention',
+    startDate: '2026-12-22',
+    endDate: '2026-12-18',
+    expectedAttendance: 5000,
+    venueIds: [randomUUID()]
+  });
+  assert.equal(invertedEvent.success, false);
+
+  const invertedSession = CreateEventSessionSchema.safeParse({
+    title: 'Inverted Session',
+    sessionDate: '2026-12-18',
+    dayNumber: 1,
+    period: 'EVENING',
+    venueId: randomUUID(),
+    startsAtIso: '2026-12-18T22:00:00.000Z',
+    endsAtIso: '2026-12-18T18:00:00.000Z'
+  });
+  assert.equal(invertedSession.success, false);
 });

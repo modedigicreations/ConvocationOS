@@ -63,6 +63,11 @@ export interface AuthenticatedRequest {
   dbContext?: WorkspaceDbContext;
 }
 
+const DEV_DEFAULT_KEK = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+const DEV_DEFAULT_JWT = 'convocationos-local-dev-jwt-secret-minimum-32-bytes-long!!';
+const DEV_DEFAULT_AUDIT = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+const DEV_DEFAULT_DB_PW = 'change_me_strong_db_password';
+
 @Injectable()
 export class RuntimeConfigService {
   readonly port = Number(process.env.PORT ?? 4300);
@@ -71,18 +76,36 @@ export class RuntimeConfigService {
     process.env.DATABASE_ADMIN_URL ?? 'postgresql://postgres@127.0.0.1:5432/convocationos';
   readonly databaseAppUrl =
     process.env.DATABASE_APP_URL ??
-    'postgresql://convocation_app:change_me_strong_db_password@127.0.0.1:5432/convocationos';
-  readonly dbAppRolePassword = process.env.DB_APP_ROLE_PASSWORD ?? 'change_me_strong_db_password';
-  readonly masterKekHex =
-    process.env.CONVOCATION_MASTER_KEK_HEX ??
-    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
-  readonly jwtSecret =
-    process.env.CONVOCATION_JWT_SECRET ??
-    'convocationos-local-dev-jwt-secret-minimum-32-bytes-long!!';
-  readonly auditHmacHex =
-    process.env.CONVOCATION_AUDIT_HMAC_HEX ??
-    'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+    `postgresql://convocation_app:${DEV_DEFAULT_DB_PW}@127.0.0.1:5432/convocationos`;
+  readonly dbAppRolePassword = process.env.DB_APP_ROLE_PASSWORD ?? DEV_DEFAULT_DB_PW;
+  readonly masterKekHex = process.env.CONVOCATION_MASTER_KEK_HEX ?? DEV_DEFAULT_KEK;
+  readonly jwtSecret = process.env.CONVOCATION_JWT_SECRET ?? DEV_DEFAULT_JWT;
+  readonly auditHmacHex = process.env.CONVOCATION_AUDIT_HMAC_HEX ?? DEV_DEFAULT_AUDIT;
   readonly autoMigrate = process.env.CONVOCATION_SKIP_AUTO_MIGRATE !== 'true';
+
+  constructor() {
+    if (this.jwtSecret.length < 32) {
+      throw new Error('CONVOCATION_JWT_SECRET must be at least 32 characters long');
+    }
+    if (!/^[0-9a-fA-F]{64}$/.test(this.masterKekHex)) {
+      throw new Error('CONVOCATION_MASTER_KEK_HEX must be 64 hex characters (32 bytes)');
+    }
+    if (!/^[0-9a-fA-F]{64}$/.test(this.auditHmacHex)) {
+      throw new Error('CONVOCATION_AUDIT_HMAC_HEX must be 64 hex characters (32 bytes)');
+    }
+    if (process.env.NODE_ENV === 'production') {
+      if (
+        this.masterKekHex === DEV_DEFAULT_KEK ||
+        this.jwtSecret === DEV_DEFAULT_JWT ||
+        this.auditHmacHex === DEV_DEFAULT_AUDIT ||
+        this.dbAppRolePassword === DEV_DEFAULT_DB_PW
+      ) {
+        throw new Error(
+          'Production startup blocked: cryptographic keys and DB credentials must not use development defaults'
+        );
+      }
+    }
+  }
 }
 
 @Injectable()
@@ -315,6 +338,7 @@ export class AuditLedgerService {
 @Injectable()
 export class RateLimiterService {
   private readonly buckets = new Map<string, number[]>();
+  private static readonly MAX_BUCKETS = 10_000;
 
   enforce(key: string, maxRequests: number, windowMs: number): void {
     const now = Date.now();
@@ -327,7 +351,15 @@ export class RateLimiterService {
       );
     }
     recent.push(now);
+    this.buckets.delete(key);
     this.buckets.set(key, recent);
+
+    if (this.buckets.size > RateLimiterService.MAX_BUCKETS) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.buckets.delete(oldestKey);
+      }
+    }
   }
 }
 

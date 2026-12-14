@@ -1,4 +1,8 @@
-import type { OfflineMutation, QrBadgeClaims } from '@convocationos/contracts';
+import {
+  QrBadgeClaimsSchema,
+  type OfflineMutation,
+  type QrBadgeClaims
+} from '@convocationos/contracts';
 
 const DB_NAME = 'convocationos_offline_vault_v1';
 const DB_VERSION = 1;
@@ -264,18 +268,29 @@ export async function verifyQrBadgeOffline(
   }
 
   let claims: QrBadgeClaims;
+  let spkiBytes: Uint8Array;
+  let sigBytes: Uint8Array;
   try {
     const decodedJson = new TextDecoder().decode(base64UrlToBytes(parts[1]));
-    claims = JSON.parse(decodedJson) as QrBadgeClaims;
+    const parsed = QrBadgeClaimsSchema.safeParse(JSON.parse(decodedJson));
+    if (!parsed.success) {
+      return { valid: false, reason: 'Invalid QR badge claims schema' };
+    }
+    claims = parsed.data;
+    spkiBytes = base64ToBytes(manifest.badgePublicKeySpkiBase64);
+    sigBytes = base64UrlToBytes(parts[2]);
   } catch {
-    return { valid: false, reason: 'Corrupted QR badge payload' };
+    return { valid: false, reason: 'Corrupted QR badge payload or signature encoding' };
   }
 
+  if (sigBytes.byteLength !== 64) {
+    return { valid: false, reason: 'Invalid Ed25519 signature length' };
+  }
   if (claims.eid !== manifest.eventId) {
     return { valid: false, reason: 'QR badge was issued for a different convention' };
   }
   const nowSec = Math.floor(Date.now() / 1000);
-  if (typeof claims.exp === 'number' && nowSec > claims.exp) {
+  if (nowSec > claims.exp) {
     return { valid: false, reason: 'QR badge has expired' };
   }
   if (manifest.blockedBadgeIds.includes(claims.bid)) {
@@ -286,7 +301,6 @@ export async function verifyQrBadgeOffline(
   }
 
   try {
-    const spkiBytes = base64ToBytes(manifest.badgePublicKeySpkiBase64);
     const pubKey = await crypto.subtle.importKey(
       'spki',
       toArrayBuffer(spkiBytes),
@@ -294,7 +308,6 @@ export async function verifyQrBadgeOffline(
       false,
       ['verify']
     );
-    const sigBytes = base64UrlToBytes(parts[2]);
     const payloadAscii = new TextEncoder().encode(parts[1]);
     const ok = await crypto.subtle.verify(
       { name: 'Ed25519' },
@@ -303,11 +316,16 @@ export async function verifyQrBadgeOffline(
       toArrayBuffer(payloadAscii)
     );
     if (!ok) {
-      return { valid: false, reason: 'Ed25519 cryptographic signature verification FAILED (forged badge)' };
+      return {
+        valid: false,
+        reason: 'Ed25519 cryptographic signature verification FAILED (forged badge)'
+      };
     }
     return { valid: true, claims, verifiedCryptographically: true };
   } catch {
-    // Graceful fallback only if older WebView lacks Ed25519 subtle support; server sync still re-verifies Ed25519 strictly
-    return { valid: true, claims, verifiedCryptographically: false };
+    return {
+      valid: false,
+      reason: 'Ed25519 cryptographic verification unavailable or rejected by Web Crypto'
+    };
   }
 }

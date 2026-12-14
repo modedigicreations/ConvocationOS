@@ -9,6 +9,7 @@ import {
   Module,
   NotFoundException,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Req,
@@ -396,6 +397,88 @@ export class OperationsController {
     return { org, ev, dek, privKey };
   }
 
+  private async assertEventExists(
+    client: pg.PoolClient,
+    tenantId: string,
+    eventId: string
+  ): Promise<void> {
+    const r = await client.query('SELECT 1 FROM events WHERE id = $1 AND tenant_id = $2', [
+      eventId,
+      tenantId
+    ]);
+    if (r.rowCount === 0) {
+      throw new NotFoundException('Event not found');
+    }
+  }
+
+  private async isVenueLinkedToEvent(
+    client: pg.PoolClient,
+    tenantId: string,
+    eventId: string,
+    venueId: string
+  ): Promise<boolean> {
+    const r = await client.query(
+      'SELECT 1 FROM event_venues WHERE tenant_id = $1 AND event_id = $2 AND venue_id = $3',
+      [tenantId, eventId, venueId]
+    );
+    return (r.rowCount ?? 0) > 0;
+  }
+
+  private async verifyBadgeAuthorizedInDb(
+    client: pg.PoolClient,
+    tenantId: string,
+    eventId: string,
+    badgeId: string
+  ): Promise<
+    | { ok: true; badgeId: string }
+    | { ok: false; code: 'REVOKED_OR_MISSING' | 'UNAPPROVED_ACCREDITATION'; message: string }
+  > {
+    const badgeRes = await client.query<{
+      id: string;
+      is_revoked: boolean;
+      subject_type: string;
+      subject_id: string;
+    }>(
+      `SELECT id, is_revoked, subject_type, subject_id
+       FROM badges WHERE id = $1 AND event_id = $2 AND tenant_id = $3`,
+      [badgeId, eventId, tenantId]
+    );
+    const badge = badgeRes.rows[0];
+    if (!badge || badge.is_revoked) {
+      return {
+        ok: false,
+        code: 'REVOKED_OR_MISSING',
+        message: 'Badge has been revoked or does not exist'
+      };
+    }
+    if (badge.subject_type === 'DELEGATE') {
+      const delRes = await client.query<{ accreditation_status: string }>(
+        'SELECT accreditation_status FROM delegates WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+        [badge.subject_id, eventId, tenantId]
+      );
+      if (delRes.rows[0]?.accreditation_status !== 'APPROVED') {
+        return {
+          ok: false,
+          code: 'UNAPPROVED_ACCREDITATION',
+          message: 'VIP/Delegate accreditation is pending Protocol approval or revoked'
+        };
+      }
+    } else if (badge.subject_type === 'VOLUNTEER') {
+      const volRes = await client.query<{ verification_status: string }>(
+        'SELECT verification_status FROM standing_volunteers WHERE id = $1 AND tenant_id = $2',
+        [badge.subject_id, tenantId]
+      );
+      if (volRes.rows[0]?.verification_status !== 'VERIFIED') {
+        return {
+          ok: false,
+          code: 'REVOKED_OR_MISSING',
+          message: 'Volunteer verification is suspended or inactive'
+        };
+      }
+    }
+    return { ok: true, badgeId: badge.id };
+  }
+
   // ==========================================================================
   // Pillar 1: Delegates, VIP Accreditation, Printable SVG Badges & Attendance
   // ==========================================================================
@@ -403,7 +486,7 @@ export class OperationsController {
   @RequirePermission('delegate:manage')
   @Post('events/:eventId/delegates')
   async registerDelegateWorkspace(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -438,7 +521,7 @@ export class OperationsController {
   @RequirePermission('delegate:manage')
   @Post('events/:eventId/delegates/group')
   async registerGroupWorkspace(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -476,11 +559,15 @@ export class OperationsController {
   }
 
   @Get('events/:eventId/delegates')
-  async listDelegates(@Param('eventId') eventId: string, @Req() req: AuthenticatedRequest) {
+  async listDelegates(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Req() req: AuthenticatedRequest
+  ) {
     const p = req.principal!;
     const canSeePhone =
       p.permissions.has('delegate:manage') || p.permissions.has('logistics:manage');
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const orgRes = await client.query<{ wrapped_dek: string }>(
         'SELECT wrapped_dek FROM organisations WHERE id = $1',
         [p.tenantId]
@@ -547,8 +634,8 @@ export class OperationsController {
   @RequirePermission('protocol:vip_accredit')
   @Post('events/:eventId/delegates/:delegateId/vip-accredit')
   async accreditVip(
-    @Param('eventId') eventId: string,
-    @Param('delegateId') delegateId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Param('delegateId', ParseUUIDPipe) delegateId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -632,8 +719,8 @@ export class OperationsController {
 
   @Get('events/:eventId/delegates/:delegateId/protocol-notes')
   async getProtocolNotes(
-    @Param('eventId') eventId: string,
-    @Param('delegateId') delegateId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Param('delegateId', ParseUUIDPipe) delegateId: string,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;
@@ -680,8 +767,8 @@ export class OperationsController {
   @RequirePermission('delegate:manage')
   @Get('events/:eventId/badges/:badgeId/svg')
   async getPrintableBadgeSvg(
-    @Param('eventId') eventId: string,
-    @Param('badgeId') badgeId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Param('badgeId', ParseUUIDPipe) badgeId: string,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;
@@ -704,8 +791,9 @@ export class OperationsController {
       if (!badge) {
         throw new NotFoundException('Badge not found');
       }
-      if (badge.is_revoked) {
-        throw new ForbiddenException('Cannot print a revoked accreditation badge');
+      const badgeAuth = await this.verifyBadgeAuthorizedInDb(client, p.tenantId, eventId, badge.id);
+      if (!badgeAuth.ok) {
+        throw new ForbiddenException(badgeAuth.message);
       }
       return {
         badgeId: badge.id,
@@ -727,7 +815,7 @@ export class OperationsController {
   @RequirePermission('attendance:checkin')
   @Post('events/:eventId/attendance/checkin')
   async recordOnlineCheckin(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -735,6 +823,17 @@ export class OperationsController {
     const input = parseBody(RecordAttendanceCheckinSchema, rawBody);
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
       const { ev } = await this.loadTenantDekAndEventKeys(client, p.tenantId, eventId);
+      const sessRes = await client.query(
+        'SELECT 1 FROM event_sessions WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+        [input.sessionId, eventId, p.tenantId]
+      );
+      if (sessRes.rowCount === 0) {
+        throw new BadRequestException('Session does not belong to this convention event');
+      }
+      if (!(await this.isVenueLinkedToEvent(client, p.tenantId, eventId, input.venueId))) {
+        throw new BadRequestException('Venue is not linked to this convention event');
+      }
+
       const verified = verifyQrBadgeToken<QrBadgeClaims>(
         input.qrToken,
         ev.badge_public_key_spki
@@ -747,29 +846,14 @@ export class OperationsController {
         throw new ForbiddenException('QR badge belongs to a different convention or organisation');
       }
 
-      const badgeRes = await client.query<{
-        id: string;
-        is_revoked: boolean;
-        subject_type: string;
-        subject_id: string;
-      }>(
-        `SELECT id, is_revoked, subject_type, subject_id
-         FROM badges WHERE id = $1 AND event_id = $2 AND tenant_id = $3`,
-        [claims.bid, eventId, p.tenantId]
+      const badgeAuth = await this.verifyBadgeAuthorizedInDb(
+        client,
+        p.tenantId,
+        eventId,
+        claims.bid
       );
-      const badge = badgeRes.rows[0];
-      if (!badge || badge.is_revoked) {
-        throw new ForbiddenException('Badge has been revoked or does not exist');
-      }
-
-      if (badge.subject_type === 'DELEGATE') {
-        const delRes = await client.query<{ accreditation_status: string }>(
-          'SELECT accreditation_status FROM delegates WHERE id = $1 AND tenant_id = $2',
-          [badge.subject_id, p.tenantId]
-        );
-        if (delRes.rows[0]?.accreditation_status !== 'APPROVED') {
-          throw new ForbiddenException('VIP/Delegate accreditation is pending Protocol approval');
-        }
+      if (!badgeAuth.ok) {
+        throw new ForbiddenException(badgeAuth.message);
       }
 
       const insRes = await client.query<{ id: string; checked_in_at: string }>(
@@ -784,7 +868,7 @@ export class OperationsController {
           eventId,
           input.sessionId,
           input.venueId,
-          badge.id,
+          badgeAuth.badgeId,
           claims.sub,
           claims.cat,
           input.gateLabel,
@@ -813,9 +897,13 @@ export class OperationsController {
   }
 
   @Get('events/:eventId/attendance')
-  async getAttendanceSummary(@Param('eventId') eventId: string, @Req() req: AuthenticatedRequest) {
+  async getAttendanceSummary(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Req() req: AuthenticatedRequest
+  ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const bySession = await client.query<{
         session_id: string;
         title: string;
@@ -882,7 +970,7 @@ export class OperationsController {
 
   @Get('events/:eventId/offline/manifest')
   async getOfflineFieldManifest(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;
@@ -962,7 +1050,7 @@ export class OperationsController {
 
   @Post('events/:eventId/offline/sync')
   async syncOfflineBatch(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -972,6 +1060,8 @@ export class OperationsController {
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
       const { ev } = await this.loadTenantDekAndEventKeys(client, p.tenantId, eventId);
       const receipts: OfflineSyncMutationReceipt[] = [];
+      const serverNowMs = Date.now();
+      const serverNowSec = Math.floor(serverNowMs / 1000);
 
       for (const m of batch.mutations) {
         const existingReceipt = await client.query<{
@@ -998,132 +1088,183 @@ export class OperationsController {
 
         let outcome: OfflineSyncMutationReceipt['outcome'] = 'APPLIED';
         let detail = 'Applied cleanly';
+        const clientRecordedMs = new Date(m.clientRecordedAt).getTime();
 
-        if (m.mutationType === 'ATTENDANCE_CHECKIN') {
+        if (clientRecordedMs > serverNowMs + 5 * 60_000) {
+          outcome = 'REJECTED_STOCK_OR_RULE';
+          detail = 'Client timestamp exceeds maximum allowed future clock skew (5 minutes)';
+        } else if (m.mutationType === 'ATTENDANCE_CHECKIN') {
           if (!p.permissions.has('attendance:checkin')) {
             throw new ForbiddenException('Missing attendance:checkin permission for offline sync');
           }
-          const v = verifyQrBadgeToken<QrBadgeClaims>(
-            m.qrToken,
-            ev.badge_public_key_spki,
-            Math.floor(new Date(m.clientRecordedAt).getTime() / 1000)
+          const sessCheck = await client.query(
+            'SELECT 1 FROM event_sessions WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+            [m.sessionId, eventId, p.tenantId]
           );
-          if (!v.valid || v.claims.tid !== p.tenantId || v.claims.eid !== eventId) {
-            outcome = 'REJECTED_INVALID_BADGE';
-            detail = !v.valid ? v.reason : 'CROSS_EVENT_BADGE';
+          const venueOk = await this.isVenueLinkedToEvent(client, p.tenantId, eventId, m.venueId);
+          if (sessCheck.rowCount === 0 || !venueOk) {
+            outcome = 'REJECTED_STOCK_OR_RULE';
+            detail = 'Session or venue does not belong to this convention event';
           } else {
-            const bRes = await client.query<{
-              id: string;
-              is_revoked: boolean;
-              subject_type: string;
-              subject_id: string;
-            }>(
-              'SELECT id, is_revoked, subject_type, subject_id FROM badges WHERE id = $1 AND tenant_id = $2',
-              [v.claims.bid, p.tenantId]
+            const verifyAtSec = Math.max(serverNowSec, Math.floor(clientRecordedMs / 1000));
+            const v = verifyQrBadgeToken<QrBadgeClaims>(
+              m.qrToken,
+              ev.badge_public_key_spki,
+              verifyAtSec
             );
-            const badge = bRes.rows[0];
-            if (!badge || badge.is_revoked) {
-              outcome = 'REJECTED_REVOKED_BADGE';
-              detail = 'Badge revoked or missing';
+            const parsedClaims = v.valid ? QrBadgeClaimsSchema.safeParse(v.claims) : null;
+            if (
+              !v.valid ||
+              !parsedClaims?.success ||
+              parsedClaims.data.tid !== p.tenantId ||
+              parsedClaims.data.eid !== eventId
+            ) {
+              outcome = 'REJECTED_INVALID_BADGE';
+              detail = !v.valid ? v.reason : 'CROSS_EVENT_OR_MALFORMED_BADGE';
             } else {
-              const ins = await client.query(
-                `INSERT INTO attendance_checkins (
-                  tenant_id, event_id, session_id, venue_id, badge_id, subject_id,
-                  subject_category, gate_label, source_mode, checked_in_by_user_id, checked_in_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'OFFLINE_SYNC', $9, $10::timestamptz)
-                ON CONFLICT (session_id, badge_id) DO NOTHING`,
-                [
-                  p.tenantId,
-                  eventId,
-                  m.sessionId,
-                  m.venueId,
-                  badge.id,
-                  v.claims.sub,
-                  v.claims.cat,
-                  m.gateLabel,
-                  p.userId,
-                  m.clientRecordedAt
-                ]
+              const claims = parsedClaims.data;
+              const badgeAuth = await this.verifyBadgeAuthorizedInDb(
+                client,
+                p.tenantId,
+                eventId,
+                claims.bid
               );
-              if (ins.rowCount === 0) {
-                outcome = 'CONFLICT_DUPLICATE';
-                detail = 'Delegate already checked in for this session at another gate';
+              if (!badgeAuth.ok) {
+                outcome = 'REJECTED_REVOKED_BADGE';
+                detail = badgeAuth.message;
               } else {
-                detail = `Checked in ${v.claims.name}`;
+                const ins = await client.query(
+                  `INSERT INTO attendance_checkins (
+                    tenant_id, event_id, session_id, venue_id, badge_id, subject_id,
+                    subject_category, gate_label, source_mode, checked_in_by_user_id, checked_in_at
+                  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'OFFLINE_SYNC', $9, $10::timestamptz)
+                  ON CONFLICT (session_id, badge_id) DO NOTHING`,
+                  [
+                    p.tenantId,
+                    eventId,
+                    m.sessionId,
+                    m.venueId,
+                    badgeAuth.badgeId,
+                    claims.sub,
+                    claims.cat,
+                    m.gateLabel,
+                    p.userId,
+                    m.clientRecordedAt
+                  ]
+                );
+                if (ins.rowCount === 0) {
+                  outcome = 'CONFLICT_DUPLICATE';
+                  detail = 'Delegate already checked in for this session at another gate';
+                } else {
+                  detail = `Checked in ${claims.name}`;
+                }
               }
             }
           }
         } else if (m.mutationType === 'VOLUNTEER_SHIFT_CHECKIN') {
-          const upd = await client.query(
-            `INSERT INTO duty_shift_assignments (tenant_id, event_id, shift_id, deployment_id, attendance_status, checked_in_at)
-             VALUES ($1, $2, $3, $4, 'CHECKED_IN', $5::timestamptz)
-             ON CONFLICT (shift_id, deployment_id) DO UPDATE
-             SET attendance_status = 'CHECKED_IN',
-                 checked_in_at = COALESCE(duty_shift_assignments.checked_in_at, EXCLUDED.checked_in_at)`,
-            [p.tenantId, eventId, m.shiftId, m.deploymentId, m.clientRecordedAt]
+          if (!p.permissions.has('volunteer:manage') && !p.permissions.has('attendance:checkin')) {
+            throw new ForbiddenException(
+              'Missing volunteer:manage or attendance:checkin permission for offline shift sync'
+            );
+          }
+          const shiftOk = await client.query(
+            'SELECT 1 FROM duty_shifts WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+            [m.shiftId, eventId, p.tenantId]
           );
-          detail = `Shift attendance synced (${upd.rowCount ?? 0})`;
+          const depOk = await client.query(
+            'SELECT 1 FROM volunteer_deployments WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+            [m.deploymentId, eventId, p.tenantId]
+          );
+          if (shiftOk.rowCount === 0 || depOk.rowCount === 0) {
+            outcome = 'REJECTED_STOCK_OR_RULE';
+            detail = 'Shift or volunteer deployment does not belong to this convention event';
+          } else {
+            const upd = await client.query(
+              `INSERT INTO duty_shift_assignments (tenant_id, event_id, shift_id, deployment_id, attendance_status, checked_in_at)
+               VALUES ($1, $2, $3, $4, 'CHECKED_IN', $5::timestamptz)
+               ON CONFLICT (shift_id, deployment_id) DO UPDATE
+               SET attendance_status = 'CHECKED_IN',
+                   checked_in_at = COALESCE(duty_shift_assignments.checked_in_at, EXCLUDED.checked_in_at)`,
+              [p.tenantId, eventId, m.shiftId, m.deploymentId, m.clientRecordedAt]
+            );
+            detail = `Shift attendance synced (${upd.rowCount ?? 0})`;
+          }
         } else if (m.mutationType === 'WELFARE_DISTRIBUTION') {
           if (!p.permissions.has('welfare:operate')) {
             throw new ForbiddenException('Missing welfare:operate permission for offline sync');
           }
-          const v = verifyQrBadgeToken<QrBadgeClaims>(
-            m.qrToken,
-            ev.badge_public_key_spki,
-            Math.floor(new Date(m.clientRecordedAt).getTime() / 1000)
-          );
-          if (!v.valid || v.claims.tid !== p.tenantId || v.claims.eid !== eventId) {
-            outcome = 'REJECTED_INVALID_BADGE';
-            detail = !v.valid ? v.reason : 'CROSS_EVENT_BADGE';
+          const venueOk = await this.isVenueLinkedToEvent(client, p.tenantId, eventId, m.venueId);
+          if (!venueOk) {
+            outcome = 'REJECTED_STOCK_OR_RULE';
+            detail = 'Distribution venue is not linked to this convention event';
           } else {
-            const bRes = await client.query<{ id: string; is_revoked: boolean }>(
-              'SELECT id, is_revoked FROM badges WHERE id = $1 AND tenant_id = $2',
-              [v.claims.bid, p.tenantId]
+            const verifyAtSec = Math.max(serverNowSec, Math.floor(clientRecordedMs / 1000));
+            const v = verifyQrBadgeToken<QrBadgeClaims>(
+              m.qrToken,
+              ev.badge_public_key_spki,
+              verifyAtSec
             );
-            const badge = bRes.rows[0];
-            if (!badge || badge.is_revoked) {
-              outcome = 'REJECTED_REVOKED_BADGE';
-              detail = 'Badge revoked or missing';
+            const parsedClaims = v.valid ? QrBadgeClaimsSchema.safeParse(v.claims) : null;
+            if (
+              !v.valid ||
+              !parsedClaims?.success ||
+              parsedClaims.data.tid !== p.tenantId ||
+              parsedClaims.data.eid !== eventId
+            ) {
+              outcome = 'REJECTED_INVALID_BADGE';
+              detail = !v.valid ? v.reason : 'CROSS_EVENT_OR_MALFORMED_BADGE';
             } else {
-              const dupDist = await client.query(
-                `SELECT 1 FROM welfare_distributions
-                 WHERE tenant_id = $1 AND inventory_item_id = $2 AND badge_id = $3 AND distribution_window = $4`,
-                [p.tenantId, m.inventoryItemId, badge.id, m.distributionWindow]
+              const claims = parsedClaims.data;
+              const badgeAuth = await this.verifyBadgeAuthorizedInDb(
+                client,
+                p.tenantId,
+                eventId,
+                claims.bid
               );
-              if ((dupDist.rowCount ?? 0) > 0) {
-                outcome = 'CONFLICT_DUPLICATE';
-                detail = `Anti-double-dip: already redeemed window ${m.distributionWindow}`;
+              if (!badgeAuth.ok) {
+                outcome = 'REJECTED_REVOKED_BADGE';
+                detail = badgeAuth.message;
               } else {
-                const stockRes = await client.query(
-                  `UPDATE welfare_inventory_items
-                   SET remaining_quantity = remaining_quantity - $1
-                   WHERE id = $2 AND tenant_id = $3 AND event_id = $4 AND remaining_quantity >= $1`,
-                  [m.quantity, m.inventoryItemId, p.tenantId, eventId]
+                const dupDist = await client.query(
+                  `SELECT 1 FROM welfare_distributions
+                   WHERE tenant_id = $1 AND inventory_item_id = $2 AND badge_id = $3 AND distribution_window = $4`,
+                  [p.tenantId, m.inventoryItemId, badgeAuth.badgeId, m.distributionWindow]
                 );
-                if (stockRes.rowCount === 0) {
-                  outcome = 'REJECTED_STOCK_OR_RULE';
-                  detail = 'Insufficient remaining inventory stock';
+                if ((dupDist.rowCount ?? 0) > 0) {
+                  outcome = 'CONFLICT_DUPLICATE';
+                  detail = `Anti-double-dip: already redeemed window ${m.distributionWindow}`;
                 } else {
-                  await client.query(
-                    `INSERT INTO welfare_distributions (
-                      tenant_id, event_id, inventory_item_id, badge_id, subject_id,
-                      distribution_window, quantity, venue_id, source_mode,
-                      distributed_by_user_id, distributed_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'OFFLINE_SYNC', $9, $10::timestamptz)`,
-                    [
-                      p.tenantId,
-                      eventId,
-                      m.inventoryItemId,
-                      badge.id,
-                      v.claims.sub,
-                      m.distributionWindow,
-                      m.quantity,
-                      m.venueId,
-                      p.userId,
-                      m.clientRecordedAt
-                    ]
+                  const stockRes = await client.query(
+                    `UPDATE welfare_inventory_items
+                     SET remaining_quantity = remaining_quantity - $1
+                     WHERE id = $2 AND tenant_id = $3 AND event_id = $4 AND remaining_quantity >= $1`,
+                    [m.quantity, m.inventoryItemId, p.tenantId, eventId]
                   );
-                  detail = `Distributed ${m.quantity} to ${v.claims.name}`;
+                  if (stockRes.rowCount === 0) {
+                    outcome = 'REJECTED_STOCK_OR_RULE';
+                    detail = 'Insufficient remaining inventory stock or item not in event';
+                  } else {
+                    await client.query(
+                      `INSERT INTO welfare_distributions (
+                        tenant_id, event_id, inventory_item_id, badge_id, subject_id,
+                        distribution_window, quantity, venue_id, source_mode,
+                        distributed_by_user_id, distributed_at
+                      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'OFFLINE_SYNC', $9, $10::timestamptz)`,
+                      [
+                        p.tenantId,
+                        eventId,
+                        m.inventoryItemId,
+                        badgeAuth.badgeId,
+                        claims.sub,
+                        m.distributionWindow,
+                        m.quantity,
+                        m.venueId,
+                        p.userId,
+                        m.clientRecordedAt
+                      ]
+                    );
+                    detail = `Distributed ${m.quantity} to ${claims.name}`;
+                  }
                 }
               }
             }
@@ -1132,26 +1273,31 @@ export class OperationsController {
           if (!p.permissions.has('command:operate')) {
             throw new ForbiddenException('Missing command:operate permission for offline sync');
           }
-          const incId = randomUUID();
-          await client.query(
-            `INSERT INTO incidents (
-              id, tenant_id, event_id, venue_id, category, severity, status,
-              title, operational_summary, reported_by_user_id, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, 'OPEN', $7, $8, $9, $10::timestamptz)`,
-            [
-              incId,
-              p.tenantId,
-              eventId,
-              m.venueId,
-              m.category,
-              m.severity,
-              m.title,
-              m.operationalSummary,
-              p.userId,
-              m.clientRecordedAt
-            ]
-          );
-          detail = `Incident logged (${incId})`;
+          if (!(await this.isVenueLinkedToEvent(client, p.tenantId, eventId, m.venueId))) {
+            outcome = 'REJECTED_STOCK_OR_RULE';
+            detail = 'Incident venue is not linked to this convention event';
+          } else {
+            const incId = randomUUID();
+            await client.query(
+              `INSERT INTO incidents (
+                id, tenant_id, event_id, venue_id, category, severity, status,
+                title, operational_summary, reported_by_user_id, created_at
+              ) VALUES ($1, $2, $3, $4, $5, $6, 'OPEN', $7, $8, $9, $10::timestamptz)`,
+              [
+                incId,
+                p.tenantId,
+                eventId,
+                m.venueId,
+                m.category,
+                m.severity,
+                m.title,
+                m.operationalSummary,
+                p.userId,
+                m.clientRecordedAt
+              ]
+            );
+            detail = `Incident logged (${incId})`;
+          }
         }
 
         const nowIso = new Date().toISOString();
@@ -1337,7 +1483,7 @@ export class OperationsController {
   @RequirePermission('volunteer:manage')
   @Patch('volunteers/:volunteerId/verify')
   async verifyVolunteer(
-    @Param('volunteerId') volunteerId: string,
+    @Param('volunteerId', ParseUUIDPipe) volunteerId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -1352,6 +1498,14 @@ export class OperationsController {
       );
       if (res.rowCount === 0) {
         throw new NotFoundException('Volunteer not found');
+      }
+      if (input.verificationStatus === 'SUSPENDED') {
+        await client.query(
+          `UPDATE badges
+           SET is_revoked = true, revoked_reason = 'VOLUNTEER_SUSPENDED', revoked_at = now()
+           WHERE tenant_id = $1 AND subject_type = 'VOLUNTEER' AND subject_id = $2`,
+          [p.tenantId, volunteerId]
+        );
       }
       await this.audit.append(client, {
         tenantId: p.tenantId,
@@ -1368,7 +1522,7 @@ export class OperationsController {
   @RequirePermission('volunteer:manage')
   @Post('events/:eventId/volunteers/deploy')
   async deployVolunteer(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -1464,9 +1618,13 @@ export class OperationsController {
   }
 
   @Get('events/:eventId/volunteers/deployments')
-  async listDeployments(@Param('eventId') eventId: string, @Req() req: AuthenticatedRequest) {
+  async listDeployments(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Req() req: AuthenticatedRequest
+  ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const res = await client.query<{
         id: string;
         volunteer_id: string;
@@ -1509,7 +1667,7 @@ export class OperationsController {
   @RequirePermission('volunteer:manage')
   @Post('events/:eventId/shifts')
   async createDutyShift(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -1517,6 +1675,20 @@ export class OperationsController {
     const input = parseBody(CreateDutyShiftSchema, rawBody);
     const shiftId = randomUUID();
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
+      if (!(await this.isVenueLinkedToEvent(client, p.tenantId, eventId, input.venueId))) {
+        throw new BadRequestException('Venue is not linked to this convention event');
+      }
+      for (const depId of input.assignedDeploymentIds) {
+        const depCheck = await client.query(
+          'SELECT 1 FROM volunteer_deployments WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+          [depId, eventId, p.tenantId]
+        );
+        if (depCheck.rowCount === 0) {
+          throw new BadRequestException(`Deployment ${depId} does not belong to this convention`);
+        }
+      }
+
       await client.query(
         `INSERT INTO duty_shifts (
           id, tenant_id, event_id, department_code, team_name, venue_id,
@@ -1549,9 +1721,13 @@ export class OperationsController {
   }
 
   @Get('events/:eventId/shifts')
-  async listDutyShifts(@Param('eventId') eventId: string, @Req() req: AuthenticatedRequest) {
+  async listDutyShifts(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Req() req: AuthenticatedRequest
+  ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const shiftsRes = await client.query<{
         id: string;
         department_code: string;
@@ -1596,14 +1772,28 @@ export class OperationsController {
   @RequirePermission('volunteer:manage')
   @Post('events/:eventId/shifts/:shiftId/clock-in')
   async clockInShift(
-    @Param('eventId') eventId: string,
-    @Param('shiftId') shiftId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Param('shiftId', ParseUUIDPipe) shiftId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;
     const input = parseBody(ClockInVolunteerShiftSchema, rawBody);
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      const shiftOk = await client.query(
+        'SELECT 1 FROM duty_shifts WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+        [shiftId, eventId, p.tenantId]
+      );
+      if (shiftOk.rowCount === 0) {
+        throw new NotFoundException('Duty shift not found in this convention');
+      }
+      const depOk = await client.query(
+        'SELECT 1 FROM volunteer_deployments WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+        [input.deploymentId, eventId, p.tenantId]
+      );
+      if (depOk.rowCount === 0) {
+        throw new NotFoundException('Volunteer deployment not found in this convention');
+      }
       await client.query(
         `INSERT INTO duty_shift_assignments (tenant_id, event_id, shift_id, deployment_id, attendance_status, checked_in_at)
          VALUES ($1, $2, $3, $4, $5, now())
@@ -1623,7 +1813,7 @@ export class OperationsController {
   @RequirePermission('logistics:manage')
   @Post('events/:eventId/accommodation/requests')
   async createAccommodationRequest(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -1631,6 +1821,13 @@ export class OperationsController {
     const input = parseBody(CreateAccommodationRequestSchema, rawBody);
     const reqId = randomUUID();
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      const delOk = await client.query(
+        'SELECT 1 FROM delegates WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+        [input.delegateId, eventId, p.tenantId]
+      );
+      if (delOk.rowCount === 0) {
+        throw new NotFoundException('Delegate not found in this convention');
+      }
       await client.query(
         `INSERT INTO accommodation_requests (
           id, tenant_id, event_id, delegate_id, priority_tier, requested_nights, accessibility_requirement
@@ -1651,11 +1848,12 @@ export class OperationsController {
 
   @Get('events/:eventId/accommodation/requests')
   async listAccommodationRequests(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const res = await client.query<{
         id: string;
         delegate_id: string;
@@ -1701,7 +1899,7 @@ export class OperationsController {
   @RequirePermission('logistics:manage')
   @Post('events/:eventId/accommodation/allocate')
   async allocateHostelRoom(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -1711,16 +1909,42 @@ export class OperationsController {
       // Lock target hostel room FOR UPDATE to prevent concurrent bed over-allocation
       const roomRes = await client.query<{
         id: string;
+        venue_id: string;
         room_label: string;
+        gender_allocation: string;
         bed_capacity: number;
       }>(
-        `SELECT id, room_label, bed_capacity
+        `SELECT id, venue_id, room_label, gender_allocation, bed_capacity
          FROM hostel_rooms WHERE id = $1 AND tenant_id = $2 FOR UPDATE`,
         [input.roomId, p.tenantId]
       );
       const room = roomRes.rows[0];
       if (!room) {
         throw new NotFoundException('Hostel room not found');
+      }
+      if (!(await this.isVenueLinkedToEvent(client, p.tenantId, eventId, room.venue_id))) {
+        throw new BadRequestException('Hostel block is not linked to this convention event');
+      }
+
+      const reqRes = await client.query<{ id: string; gender: string }>(
+        `SELECT ar.id, d.gender
+         FROM accommodation_requests ar
+         JOIN delegates d ON d.id = ar.delegate_id
+         WHERE ar.id = $1 AND ar.event_id = $2 AND ar.tenant_id = $3 FOR UPDATE`,
+        [input.requestId, eventId, p.tenantId]
+      );
+      const accReq = reqRes.rows[0];
+      if (!accReq) {
+        throw new NotFoundException('Accommodation request not found');
+      }
+      if (
+        room.gender_allocation !== 'FAMILY' &&
+        room.gender_allocation !== 'VIP' &&
+        room.gender_allocation !== accReq.gender
+      ) {
+        throw new BadRequestException(
+          `Hostel room ${room.room_label} is designated for ${room.gender_allocation} delegates`
+        );
       }
 
       const occRes = await client.query<{ cnt: string }>(
@@ -1736,15 +1960,12 @@ export class OperationsController {
         );
       }
 
-      const upd = await client.query(
+      await client.query(
         `UPDATE accommodation_requests
          SET status = 'ALLOCATED', allocated_room_id = $1, allocated_at = now()
          WHERE id = $2 AND event_id = $3 AND tenant_id = $4`,
         [room.id, input.requestId, eventId, p.tenantId]
       );
-      if (upd.rowCount === 0) {
-        throw new NotFoundException('Accommodation request not found');
-      }
 
       await this.audit.append(client, {
         tenantId: p.tenantId,
@@ -1769,7 +1990,7 @@ export class OperationsController {
   @RequirePermission('logistics:manage')
   @Post('events/:eventId/transport/schedules')
   async createTransportSchedule(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -1777,6 +1998,10 @@ export class OperationsController {
     const input = parseBody(CreateTransportScheduleSchema, rawBody);
     const scheduleId = randomUUID();
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
+      if (!(await this.isVenueLinkedToEvent(client, p.tenantId, eventId, input.destinationVenueId))) {
+        throw new BadRequestException('Destination venue is not linked to this convention event');
+      }
       await client.query(
         `INSERT INTO transport_schedules (
           id, tenant_id, event_id, route_title, vehicle_plate_or_code, vehicle_type,
@@ -1803,11 +2028,12 @@ export class OperationsController {
 
   @Get('events/:eventId/transport/schedules')
   async listTransportSchedules(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const res = await client.query<{
         id: string;
         route_title: string;
@@ -1856,14 +2082,21 @@ export class OperationsController {
   @RequirePermission('logistics:manage')
   @Post('events/:eventId/transport/schedules/:scheduleId/passengers')
   async addManifestPassenger(
-    @Param('eventId') eventId: string,
-    @Param('scheduleId') scheduleId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Param('scheduleId', ParseUUIDPipe) scheduleId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;
     const input = parseBody(AddTransportManifestPassengerSchema, rawBody);
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      const delOk = await client.query(
+        'SELECT 1 FROM delegates WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+        [input.delegateId, eventId, p.tenantId]
+      );
+      if (delOk.rowCount === 0) {
+        throw new NotFoundException('Delegate not found in this convention');
+      }
       const schRes = await client.query<{ seat_capacity: number }>(
         `SELECT seat_capacity FROM transport_schedules
          WHERE id = $1 AND event_id = $2 AND tenant_id = $3 FOR UPDATE`,
@@ -1902,8 +2135,8 @@ export class OperationsController {
   @RequirePermission('logistics:manage')
   @Patch('events/:eventId/transport/schedules/:scheduleId/status')
   async updateTransportStatus(
-    @Param('eventId') eventId: string,
-    @Param('scheduleId') scheduleId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Param('scheduleId', ParseUUIDPipe) scheduleId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {

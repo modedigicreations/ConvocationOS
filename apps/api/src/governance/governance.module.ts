@@ -9,6 +9,7 @@ import {
   Module,
   NotFoundException,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Put,
@@ -16,6 +17,7 @@ import {
   UseGuards
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import type pg from 'pg';
 import {
   AllocateResourceToDepartmentSchema,
   ApproveExpenditureSchema,
@@ -78,6 +80,36 @@ export class GovernanceController {
     @Inject(RuntimeConfigService) private readonly config: RuntimeConfigService
   ) {}
 
+  private async assertEventExists(
+    client: pg.PoolClient,
+    tenantId: string,
+    eventId: string
+  ): Promise<void> {
+    const ev = await client.query('SELECT 1 FROM events WHERE id = $1 AND tenant_id = $2', [
+      eventId,
+      tenantId
+    ]);
+    if (ev.rowCount === 0) {
+      throw new NotFoundException('Event not found');
+    }
+  }
+
+  private async assertVenueLinkedToEvent(
+    client: pg.PoolClient,
+    tenantId: string,
+    eventId: string,
+    venueId: string
+  ): Promise<void> {
+    await this.assertEventExists(client, tenantId, eventId);
+    const v = await client.query(
+      'SELECT 1 FROM event_venues WHERE tenant_id = $1 AND event_id = $2 AND venue_id = $3',
+      [tenantId, eventId, venueId]
+    );
+    if (v.rowCount === 0) {
+      throw new BadRequestException('Venue is not linked to this convention event');
+    }
+  }
+
   // ==========================================================================
   // Pillar 4: Event Command Centre
   // ==========================================================================
@@ -85,11 +117,12 @@ export class GovernanceController {
   @RequirePermission('command:view')
   @Get('events/:eventId/command-centre')
   async getCommandCentreSnapshot(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const deptRes = await client.query<{
         department_code: DepartmentCode;
         status: DepartmentStatus;
@@ -271,7 +304,7 @@ export class GovernanceController {
   @RequirePermission('command:operate')
   @Put('events/:eventId/command-centre/department-status')
   async updateDepartmentStatus(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -289,6 +322,7 @@ export class GovernanceController {
     }
 
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       await client.query(
         `INSERT INTO department_status_reports (
           tenant_id, event_id, department_code, status, headline,
@@ -336,7 +370,7 @@ export class GovernanceController {
   @RequirePermission('command:operate')
   @Post('events/:eventId/incidents')
   async createIncident(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -345,6 +379,7 @@ export class GovernanceController {
     const incidentId = randomUUID();
 
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertVenueLinkedToEvent(client, p.tenantId, eventId, input.venueId);
       await client.query(
         `INSERT INTO incidents (
           id, tenant_id, event_id, venue_id, category, severity, status,
@@ -405,8 +440,8 @@ export class GovernanceController {
   @RequirePermission('command:operate')
   @Patch('events/:eventId/incidents/:incidentId')
   async escalateIncident(
-    @Param('eventId') eventId: string,
-    @Param('incidentId') incidentId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Param('incidentId', ParseUUIDPipe) incidentId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -440,7 +475,7 @@ export class GovernanceController {
   @RequirePermission('medical:confidential')
   @Post('events/:eventId/medical/cases')
   async createMedicalCase(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -450,6 +485,7 @@ export class GovernanceController {
     const caseId = randomUUID();
 
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertVenueLinkedToEvent(client, p.tenantId, eventId, input.venueId);
       const orgRes = await client.query<{ wrapped_dek: string }>(
         'SELECT wrapped_dek FROM organisations WHERE id = $1',
         [p.tenantId]
@@ -535,11 +571,12 @@ export class GovernanceController {
   @RequirePermission('medical:confidential')
   @Get('events/:eventId/medical/cases')
   async listConfidentialMedicalCases(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const orgRes = await client.query<{ wrapped_dek: string }>(
         'SELECT wrapped_dek FROM organisations WHERE id = $1',
         [p.tenantId]
@@ -606,8 +643,8 @@ export class GovernanceController {
   @RequirePermission('medical:confidential')
   @Patch('events/:eventId/medical/tickets/:ticketId/status')
   async updateMedicalTicketStatus(
-    @Param('eventId') eventId: string,
-    @Param('ticketId') ticketId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Param('ticketId', ParseUUIDPipe) ticketId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -649,7 +686,7 @@ export class GovernanceController {
   @RequirePermission('command:operate')
   @Post('events/:eventId/lost-and-found')
   async createLostAndFound(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -657,6 +694,7 @@ export class GovernanceController {
     const input = parseBody(CreateLostAndFoundSchema, rawBody);
     const id = randomUUID();
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertVenueLinkedToEvent(client, p.tenantId, eventId, input.venueId);
       await client.query(
         `INSERT INTO lost_and_found_items (
           id, tenant_id, event_id, venue_id, item_type, item_description, reporter_contact
@@ -678,8 +716,8 @@ export class GovernanceController {
   @RequirePermission('command:operate')
   @Patch('events/:eventId/lost-and-found/:itemId')
   async resolveLostAndFound(
-    @Param('eventId') eventId: string,
-    @Param('itemId') itemId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Param('itemId', ParseUUIDPipe) itemId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -702,7 +740,7 @@ export class GovernanceController {
   @RequirePermission('command:operate')
   @Post('events/:eventId/facility-issues')
   async createFacilityIssue(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -710,6 +748,7 @@ export class GovernanceController {
     const input = parseBody(CreateFacilityIssueSchema, rawBody);
     const id = randomUUID();
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertVenueLinkedToEvent(client, p.tenantId, eventId, input.venueId);
       await client.query(
         `INSERT INTO facility_issues (
           id, tenant_id, event_id, venue_id, issue_type, severity, description
@@ -731,7 +770,7 @@ export class GovernanceController {
   @RequirePermission('command:broadcast')
   @Post('events/:eventId/emergency-broadcasts')
   async sendEmergencyBroadcast(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -740,6 +779,7 @@ export class GovernanceController {
     const logId = randomUUID();
 
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const orgRes = await client.query<{
         sms_credits_balance: number;
         whatsapp_credits_balance: number;
@@ -822,7 +862,7 @@ export class GovernanceController {
   @RequirePermission('welfare:operate')
   @Post('events/:eventId/welfare/inventory')
   async createWelfareInventoryItem(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -830,6 +870,7 @@ export class GovernanceController {
     const input = parseBody(CreateWelfareInventoryItemSchema, rawBody);
     const itemId = randomUUID();
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       await client.query(
         `INSERT INTO welfare_inventory_items (
           id, tenant_id, event_id, sku_code, item_name, category, unit_label, initial_quantity, remaining_quantity
@@ -850,9 +891,13 @@ export class GovernanceController {
   }
 
   @Get('events/:eventId/welfare/inventory')
-  async listWelfareInventory(@Param('eventId') eventId: string, @Req() req: AuthenticatedRequest) {
+  async listWelfareInventory(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Req() req: AuthenticatedRequest
+  ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const res = await client.query<{
         id: string;
         sku_code: string;
@@ -883,7 +928,7 @@ export class GovernanceController {
   @RequirePermission('welfare:operate')
   @Post('events/:eventId/welfare/allocations')
   async allocateToDepartment(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -923,7 +968,7 @@ export class GovernanceController {
   @RequirePermission('welfare:operate')
   @Post('events/:eventId/welfare/distribute')
   async recordQrDistribution(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -938,6 +983,8 @@ export class GovernanceController {
       if (!ev) {
         throw new NotFoundException('Event not found');
       }
+      await this.assertVenueLinkedToEvent(client, p.tenantId, eventId, input.venueId);
+
       const verified = verifyQrBadgeToken<QrBadgeClaims>(input.qrToken, ev.badge_public_key_spki);
       if (!verified.valid) {
         throw new ForbiddenException(`Invalid beneficiary QR badge: ${verified.reason}`);
@@ -947,13 +994,37 @@ export class GovernanceController {
         throw new ForbiddenException('Badge does not belong to this convention');
       }
 
-      const bRes = await client.query<{ id: string; is_revoked: boolean }>(
-        'SELECT id, is_revoked FROM badges WHERE id = $1 AND tenant_id = $2',
-        [claims.bid, p.tenantId]
+      const bRes = await client.query<{
+        id: string;
+        is_revoked: boolean;
+        subject_type: string;
+        subject_id: string;
+      }>(
+        'SELECT id, is_revoked, subject_type, subject_id FROM badges WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+        [claims.bid, eventId, p.tenantId]
       );
       const badge = bRes.rows[0];
       if (!badge || badge.is_revoked) {
-        throw new ForbiddenException('Beneficiary badge is revoked');
+        throw new ForbiddenException('Beneficiary badge is revoked or invalid');
+      }
+      if (badge.subject_type === 'DELEGATE') {
+        const delRes = await client.query<{ accreditation_status: string }>(
+          'SELECT accreditation_status FROM delegates WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+          [badge.subject_id, eventId, p.tenantId]
+        );
+        if (delRes.rows[0]?.accreditation_status !== 'APPROVED') {
+          throw new ForbiddenException(
+            'Beneficiary accreditation is pending Protocol approval or revoked'
+          );
+        }
+      } else if (badge.subject_type === 'VOLUNTEER') {
+        const volRes = await client.query<{ verification_status: string }>(
+          'SELECT verification_status FROM standing_volunteers WHERE id = $1 AND tenant_id = $2',
+          [badge.subject_id, p.tenantId]
+        );
+        if (volRes.rows[0]?.verification_status !== 'VERIFIED') {
+          throw new ForbiddenException('Volunteer verification is suspended or inactive');
+        }
       }
 
       const dupCheck = await client.query(
@@ -1012,7 +1083,7 @@ export class GovernanceController {
   @RequirePermission('welfare:confidential')
   @Post('events/:eventId/welfare/confidential-requests')
   async createConfidentialWelfareRequest(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -1021,6 +1092,7 @@ export class GovernanceController {
     const reqId = randomUUID();
 
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const orgRes = await client.query<{ wrapped_dek: string }>(
         'SELECT wrapped_dek FROM organisations WHERE id = $1',
         [p.tenantId]
@@ -1090,11 +1162,12 @@ export class GovernanceController {
   @RequirePermission('welfare:confidential')
   @Get('events/:eventId/welfare/confidential-requests')
   async listConfidentialWelfareRequests(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const orgRes = await client.query<{ wrapped_dek: string }>(
         'SELECT wrapped_dek FROM organisations WHERE id = $1',
         [p.tenantId]
@@ -1154,7 +1227,7 @@ export class GovernanceController {
   @RequirePermission('event:manage')
   @Post('events/:eventId/budgets')
   async createBudgetLine(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -1162,6 +1235,7 @@ export class GovernanceController {
     const input = parseBody(CreateBudgetLineSchema, rawBody);
     const budgetId = randomUUID();
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       await client.query(
         `INSERT INTO budget_lines (
           id, tenant_id, event_id, department_code, line_title, currency_code, allocated_amount_minor
@@ -1182,9 +1256,13 @@ export class GovernanceController {
 
   @RequirePermission('executive:view')
   @Get('events/:eventId/budgets')
-  async listBudgetLines(@Param('eventId') eventId: string, @Req() req: AuthenticatedRequest) {
+  async listBudgetLines(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Req() req: AuthenticatedRequest
+  ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const res = await client.query<{
         id: string;
         department_code: string;
@@ -1214,7 +1292,7 @@ export class GovernanceController {
   @RequirePermission('command:operate')
   @Post('events/:eventId/expenditures')
   async createExpenditure(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -1222,13 +1300,24 @@ export class GovernanceController {
     const input = parseBody(CreateExpenditureRecordSchema, rawBody);
     const expId = randomUUID();
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
-      const blRes = await client.query<{ department_code: string }>(
-        'SELECT department_code FROM budget_lines WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
+      const blRes = await client.query<{
+        department_code: string;
+        allocated_amount_minor: string;
+        spent_approved_minor: string;
+      }>(
+        `SELECT department_code, allocated_amount_minor::text, spent_approved_minor::text
+         FROM budget_lines WHERE id = $1 AND event_id = $2 AND tenant_id = $3`,
         [input.budgetLineId, eventId, p.tenantId]
       );
       const bl = blRes.rows[0];
       if (!bl) {
         throw new NotFoundException('Budget line not found');
+      }
+      if (
+        Number(bl.spent_approved_minor) + input.amountMinor >
+        Number(bl.allocated_amount_minor)
+      ) {
+        throw new ConflictException('Expenditure exceeds remaining allocated budget line ceiling');
       }
       await client.query(
         `INSERT INTO expenditure_records (
@@ -1253,9 +1342,13 @@ export class GovernanceController {
 
   @RequirePermission('executive:view')
   @Get('events/:eventId/expenditures')
-  async listExpenditures(@Param('eventId') eventId: string, @Req() req: AuthenticatedRequest) {
+  async listExpenditures(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Req() req: AuthenticatedRequest
+  ) {
     const p = req.principal!;
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
       const res = await client.query<{
         id: string;
         budget_line_id: string;
@@ -1292,8 +1385,8 @@ export class GovernanceController {
   @RequirePermission('budget:approve')
   @Post('events/:eventId/expenditures/:expenditureId/approve')
   async approveExpenditure(
-    @Param('eventId') eventId: string,
-    @Param('expenditureId') expenditureId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Param('expenditureId', ParseUUIDPipe) expenditureId: string,
     @Body() rawBody: unknown,
     @Req() req: AuthenticatedRequest
   ) {
@@ -1319,21 +1412,39 @@ export class GovernanceController {
         throw new ConflictException(`Expenditure already ${exp.approval_status}`);
       }
 
+      if (input.approvalStatus === 'APPROVED') {
+        const blRes = await client.query<{
+          allocated_amount_minor: string;
+          spent_approved_minor: string;
+        }>(
+          `SELECT allocated_amount_minor::text, spent_approved_minor::text
+           FROM budget_lines WHERE id = $1 AND event_id = $2 AND tenant_id = $3 FOR UPDATE`,
+          [exp.budget_line_id, eventId, p.tenantId]
+        );
+        const bl = blRes.rows[0];
+        if (!bl) {
+          throw new NotFoundException('Associated budget line not found');
+        }
+        const nextSpent = Number(bl.spent_approved_minor) + Number(exp.amount_minor);
+        if (nextSpent > Number(bl.allocated_amount_minor)) {
+          throw new ConflictException(
+            'Approving this expenditure would exceed the allocated budget line ceiling'
+          );
+        }
+        await client.query(
+          `UPDATE budget_lines
+           SET spent_approved_minor = $1
+           WHERE id = $2 AND tenant_id = $3`,
+          [nextSpent, exp.budget_line_id, p.tenantId]
+        );
+      }
+
       await client.query(
         `UPDATE expenditure_records
          SET approval_status = $1, approved_by_user_id = $2, review_note = $3, reviewed_at = now()
          WHERE id = $4`,
         [input.approvalStatus, p.userId, input.reviewNote ?? null, expenditureId]
       );
-
-      if (input.approvalStatus === 'APPROVED') {
-        await client.query(
-          `UPDATE budget_lines
-           SET spent_approved_minor = spent_approved_minor + $1
-           WHERE id = $2 AND tenant_id = $3`,
-          [Number(exp.amount_minor), exp.budget_line_id, p.tenantId]
-        );
-      }
 
       await this.audit.append(client, {
         tenantId: p.tenantId,
@@ -1352,7 +1463,7 @@ export class GovernanceController {
   @RequirePermission('executive:view')
   @Get('events/:eventId/executive-report')
   async getExecutiveAccountabilityReport(
-    @Param('eventId') eventId: string,
+    @Param('eventId', ParseUUIDPipe) eventId: string,
     @Req() req: AuthenticatedRequest
   ) {
     const p = req.principal!;

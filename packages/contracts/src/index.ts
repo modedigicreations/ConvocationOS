@@ -254,6 +254,16 @@ export const RefreshTokenSchema = z.object({
   refreshToken: z.string().min(24).max(512)
 });
 
+export const SetupTotpRequestSchema = z
+  .object({
+    currentTotpCode: z
+      .string()
+      .trim()
+      .regex(/^\d{6}$/)
+      .optional()
+  })
+  .default({});
+
 export const VerifyTotpSetupSchema = z.object({
   totpCode: z.string().trim().regex(/^\d{6}$/)
 });
@@ -347,61 +357,76 @@ export const UpdatePortalBrandingSchema = z.object({
 // Conventions / Events & Reusable Event Template Duplication
 // ============================================================================
 
-export const CreateEventSchema = z.object({
-  name: z.string().trim().min(3).max(160),
-  slug: z
-    .string()
-    .trim()
-    .toLowerCase()
-    .regex(/^[a-z0-9-]{3,64}$/),
-  theme: z.string().trim().max(200).optional(),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  expectedAttendance: z.number().int().min(10).max(5_000_000),
-  venueIds: z.array(z.string().uuid()).min(1).max(100),
-  activeDepartments: z
-    .array(z.enum(DEPARTMENT_CODES))
-    .min(1)
-    .default([
-      'REGISTRATION',
-      'TRANSPORTATION',
-      'MEDICAL',
-      'ACCOMMODATION',
-      'WELFARE',
-      'PROTOCOL',
-      'SECURITY'
-    ]),
-  publicRegistrationOpen: z.boolean().default(true)
-});
+export const CreateEventSchema = z
+  .object({
+    name: z.string().trim().min(3).max(160),
+    slug: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^[a-z0-9-]{3,64}$/),
+    theme: z.string().trim().max(200).optional(),
+    startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    expectedAttendance: z.number().int().min(10).max(5_000_000),
+    venueIds: z.array(z.string().uuid()).min(1).max(100),
+    activeDepartments: z
+      .array(z.enum(DEPARTMENT_CODES))
+      .min(1)
+      .default([
+        'REGISTRATION',
+        'TRANSPORTATION',
+        'MEDICAL',
+        'ACCOMMODATION',
+        'WELFARE',
+        'PROTOCOL',
+        'SECURITY'
+      ]),
+    publicRegistrationOpen: z.boolean().default(true)
+  })
+  .refine((v) => v.endDate >= v.startDate, {
+    message: 'endDate must be on or after startDate',
+    path: ['endDate']
+  });
 
 export type CreateEventInput = z.infer<typeof CreateEventSchema>;
 
-export const CreateEventSessionSchema = z.object({
-  title: z.string().trim().min(2).max(160),
-  sessionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  dayNumber: z.number().int().min(1).max(60),
-  period: z.enum(['MORNING', 'AFTERNOON', 'EVENING', 'VIGIL', 'PLENARY']),
-  venueId: z.string().uuid(),
-  startsAtIso: z.string().datetime(),
-  endsAtIso: z.string().datetime()
-});
+export const CreateEventSessionSchema = z
+  .object({
+    title: z.string().trim().min(2).max(160),
+    sessionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    dayNumber: z.number().int().min(1).max(60),
+    period: z.enum(['MORNING', 'AFTERNOON', 'EVENING', 'VIGIL', 'PLENARY']),
+    venueId: z.string().uuid(),
+    startsAtIso: z.string().datetime(),
+    endsAtIso: z.string().datetime()
+  })
+  .refine((v) => new Date(v.endsAtIso).getTime() > new Date(v.startsAtIso).getTime(), {
+    message: 'endsAtIso must be after startsAtIso',
+    path: ['endsAtIso']
+  });
 
-export const DuplicateEventSchema = z.object({
-  newName: z.string().trim().min(3).max(160),
-  newSlug: z
-    .string()
-    .trim()
-    .toLowerCase()
-    .regex(/^[a-z0-9-]{3,64}$/),
-  newTheme: z.string().trim().max(200).optional(),
-  newStartDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  newEndDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  copySessions: z.boolean().default(true),
-  copyBudgetLines: z.boolean().default(true),
-  copyShiftTemplates: z.boolean().default(true),
-  copyWelfareSupplyPlan: z.boolean().default(true),
-  publicRegistrationOpen: z.boolean().default(true)
-});
+export const DuplicateEventSchema = z
+  .object({
+    newName: z.string().trim().min(3).max(160),
+    newSlug: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .regex(/^[a-z0-9-]{3,64}$/),
+    newTheme: z.string().trim().max(200).optional(),
+    newStartDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    newEndDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    copySessions: z.boolean().default(true),
+    copyBudgetLines: z.boolean().default(true),
+    copyShiftTemplates: z.boolean().default(true),
+    copyWelfareSupplyPlan: z.boolean().default(true),
+    publicRegistrationOpen: z.boolean().default(true)
+  })
+  .refine((v) => v.newEndDate >= v.newStartDate, {
+    message: 'newEndDate must be on or after newStartDate',
+    path: ['newEndDate']
+  });
 
 export type DuplicateEventInput = z.infer<typeof DuplicateEventSchema>;
 
@@ -495,17 +520,22 @@ export const DeployVolunteerToEventSchema = z.object({
   isTeamLeader: z.boolean().default(false)
 });
 
-export const CreateDutyShiftSchema = z.object({
-  departmentCode: z.enum(DEPARTMENT_CODES),
-  teamName: z.string().trim().min(2).max(100),
-  venueId: z.string().uuid(),
-  shiftTitle: z.string().trim().min(2).max(120),
-  shiftDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  startsAtIso: z.string().datetime(),
-  endsAtIso: z.string().datetime(),
-  requiredHeadcount: z.number().int().min(1).max(5000),
-  assignedDeploymentIds: z.array(z.string().uuid()).max(500).default([])
-});
+export const CreateDutyShiftSchema = z
+  .object({
+    departmentCode: z.enum(DEPARTMENT_CODES),
+    teamName: z.string().trim().min(2).max(100),
+    venueId: z.string().uuid(),
+    shiftTitle: z.string().trim().min(2).max(120),
+    shiftDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    startsAtIso: z.string().datetime(),
+    endsAtIso: z.string().datetime(),
+    requiredHeadcount: z.number().int().min(1).max(5000),
+    assignedDeploymentIds: z.array(z.string().uuid()).max(500).default([])
+  })
+  .refine((v) => new Date(v.endsAtIso).getTime() > new Date(v.startsAtIso).getTime(), {
+    message: 'endsAtIso must be after startsAtIso',
+    path: ['endsAtIso']
+  });
 
 export const ClockInVolunteerShiftSchema = z.object({
   deploymentId: z.string().uuid(),
