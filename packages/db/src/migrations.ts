@@ -1,0 +1,1060 @@
+import type { PoolClient } from 'pg';
+
+function escapePgLiteral(val: string): string {
+  return `'${val.replace(/'/g, "''")}'`;
+}
+
+export async function runMigrations(
+  adminClient: PoolClient,
+  appRolePassword: string
+): Promise<void> {
+  await adminClient.query('BEGIN');
+  try {
+    await adminClient.query('CREATE EXTENSION IF NOT EXISTS pgcrypto;');
+
+    await adminClient.query(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'convocation_app') THEN
+          EXECUTE 'CREATE ROLE convocation_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD ' || ${escapePgLiteral(escapePgLiteral(appRolePassword))};
+        ELSE
+          EXECUTE 'ALTER ROLE convocation_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD ' || ${escapePgLiteral(escapePgLiteral(appRolePassword))};
+        END IF;
+      END
+      $$;
+    `);
+
+    // Session Context Helper Functions
+    await adminClient.query(`
+      CREATE OR REPLACE FUNCTION app_current_mode() RETURNS text
+      LANGUAGE sql STABLE AS $$
+        SELECT COALESCE(NULLIF(current_setting('app.mode', true), ''), 'NONE');
+      $$;
+
+      CREATE OR REPLACE FUNCTION app_current_tenant_id() RETURNS uuid
+      LANGUAGE plpgsql STABLE AS $$
+      DECLARE
+        raw_val text;
+      BEGIN
+        raw_val := NULLIF(current_setting('app.tenant_id', true), '');
+        IF raw_val IS NULL THEN
+          RETURN NULL;
+        END IF;
+        RETURN raw_val::uuid;
+      EXCEPTION WHEN OTHERS THEN
+        RETURN NULL;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION app_current_user_id() RETURNS uuid
+      LANGUAGE plpgsql STABLE AS $$
+      DECLARE
+        raw_val text;
+      BEGIN
+        raw_val := NULLIF(current_setting('app.user_id', true), '');
+        IF raw_val IS NULL THEN
+          RETURN NULL;
+        END IF;
+        RETURN raw_val::uuid;
+      EXCEPTION WHEN OTHERS THEN
+        RETURN NULL;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION app_current_portal_event_id() RETURNS uuid
+      LANGUAGE plpgsql STABLE AS $$
+      DECLARE
+        raw_val text;
+      BEGIN
+        raw_val := NULLIF(current_setting('app.portal_event_id', true), '');
+        IF raw_val IS NULL THEN
+          RETURN NULL;
+        END IF;
+        RETURN raw_val::uuid;
+      EXCEPTION WHEN OTHERS THEN
+        RETURN NULL;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION app_has_department(p_dept text) RETURNS boolean
+      LANGUAGE sql STABLE AS $$
+        SELECT p_dept = ANY(
+          string_to_array(COALESCE(NULLIF(current_setting('app.departments', true), ''), ''), ',')
+        );
+      $$;
+    `);
+
+    // Core Permanent Organisational & Auth Tables
+    await adminClient.query(`
+      CREATE TABLE IF NOT EXISTS organisations (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        name text NOT NULL,
+        slug text NOT NULL UNIQUE,
+        wrapped_dek text NOT NULL,
+        portal_tagline text NOT NULL DEFAULT 'Official Delegate & Workforce Accreditation Portal',
+        primary_color_hex text NOT NULL DEFAULT '#0f766e',
+        custom_portal_enabled boolean NOT NULL DEFAULT true,
+        subscription_plan text NOT NULL DEFAULT 'ANNUAL_ENTERPRISE_MULTI_CAMP',
+        sms_credits_balance integer NOT NULL DEFAULT 5000 CHECK (sms_credits_balance >= 0),
+        whatsapp_credits_balance integer NOT NULL DEFAULT 5000 CHECK (whatsapp_credits_balance >= 0),
+        audit_seq bigint NOT NULL DEFAULT 0,
+        last_audit_hash text NOT NULL DEFAULT 'GENESIS',
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS users (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        email text NOT NULL,
+        full_name text NOT NULL,
+        password_hash text NOT NULL,
+        org_role text NOT NULL,
+        is_active boolean NOT NULL DEFAULT true,
+        totp_secret_ciphertext text,
+        totp_enabled boolean NOT NULL DEFAULT false,
+        last_totp_step bigint,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, email)
+      );
+
+      CREATE TABLE IF NOT EXISTS user_department_memberships (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        department_code text NOT NULL,
+        department_role text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, user_id, department_code)
+      );
+
+      CREATE TABLE IF NOT EXISTS refresh_tokens (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        family_id uuid NOT NULL,
+        token_hash text NOT NULL UNIQUE,
+        revoked_at timestamptz,
+        replaced_by_id uuid,
+        expires_at timestamptz NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS consumed_step_up_tokens (
+        jti text PRIMARY KEY,
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        purpose text NOT NULL,
+        consumed_at timestamptz NOT NULL DEFAULT now(),
+        expires_at timestamptz NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS standing_departments (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        department_code text NOT NULL,
+        display_name text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, department_code)
+      );
+
+      CREATE TABLE IF NOT EXISTS venues (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        code text NOT NULL,
+        category text NOT NULL,
+        campus_name text NOT NULL,
+        capacity integer NOT NULL CHECK (capacity > 0),
+        accessibility_notes text,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, code)
+      );
+
+      CREATE TABLE IF NOT EXISTS hostel_rooms (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE CASCADE,
+        room_label text NOT NULL,
+        gender_allocation text NOT NULL,
+        bed_capacity integer NOT NULL CHECK (bed_capacity > 0),
+        is_accessible boolean NOT NULL DEFAULT false,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (venue_id, room_label)
+      );
+
+      CREATE TABLE IF NOT EXISTS sop_procedures (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        department_code text NOT NULL,
+        title text NOT NULL,
+        checklist_items jsonb NOT NULL DEFAULT '[]'::jsonb,
+        version_label text NOT NULL DEFAULT 'v1.0',
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+    `);
+
+    // Events / Conventions & Multi-Venue Sessions
+    await adminClient.query(`
+      CREATE TABLE IF NOT EXISTS events (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        name text NOT NULL,
+        slug text NOT NULL,
+        theme text,
+        start_date date NOT NULL,
+        end_date date NOT NULL,
+        expected_attendance integer NOT NULL CHECK (expected_attendance > 0),
+        active_departments text[] NOT NULL,
+        public_registration_open boolean NOT NULL DEFAULT true,
+        badge_public_key_spki text NOT NULL,
+        badge_private_key_ciphertext text NOT NULL,
+        cloned_from_event_id uuid REFERENCES events(id) ON DELETE SET NULL,
+        status text NOT NULL DEFAULT 'ACTIVE',
+        created_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, slug)
+      );
+
+      CREATE TABLE IF NOT EXISTS event_venues (
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE CASCADE,
+        PRIMARY KEY (event_id, venue_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS event_sessions (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE RESTRICT,
+        title text NOT NULL,
+        session_date date NOT NULL,
+        day_number integer NOT NULL CHECK (day_number >= 1),
+        period text NOT NULL,
+        starts_at timestamptz NOT NULL,
+        ends_at timestamptz NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+    `);
+
+    // Pillar 1: Delegates, Badges, Protocol Confidential Notes & Attendance
+    await adminClient.query(`
+      CREATE TABLE IF NOT EXISTS delegates (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        badge_code text NOT NULL,
+        full_name text NOT NULL,
+        phone_ciphertext text NOT NULL,
+        email text,
+        gender text NOT NULL,
+        branch_or_church text NOT NULL,
+        category text NOT NULL DEFAULT 'DELEGATE',
+        accreditation_status text NOT NULL DEFAULT 'APPROVED',
+        requires_accommodation boolean NOT NULL DEFAULT false,
+        special_needs_note text,
+        registration_channel text NOT NULL DEFAULT 'WORKSPACE',
+        group_batch_ref text,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (event_id, badge_code)
+      );
+
+      CREATE TABLE IF NOT EXISTS badges (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        subject_type text NOT NULL,
+        subject_id uuid NOT NULL,
+        badge_code text NOT NULL,
+        category text NOT NULL,
+        holder_name text NOT NULL,
+        group_label text NOT NULL,
+        qr_token text NOT NULL,
+        is_revoked boolean NOT NULL DEFAULT false,
+        revoked_reason text,
+        revoked_at timestamptz,
+        issued_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS protocol_confidential_notes (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        delegate_id uuid NOT NULL REFERENCES delegates(id) ON DELETE CASCADE,
+        clearance_level text NOT NULL,
+        security_itinerary_ciphertext text NOT NULL,
+        recorded_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (event_id, delegate_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS attendance_checkins (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        session_id uuid NOT NULL REFERENCES event_sessions(id) ON DELETE CASCADE,
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE RESTRICT,
+        badge_id uuid NOT NULL REFERENCES badges(id) ON DELETE RESTRICT,
+        subject_id uuid NOT NULL,
+        subject_category text NOT NULL,
+        gate_label text NOT NULL DEFAULT 'MAIN-GATE',
+        source_mode text NOT NULL DEFAULT 'ONLINE',
+        checked_in_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        checked_in_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (session_id, badge_id)
+      );
+    `);
+
+    // Pillar 2: Volunteers & Workforce Management
+    await adminClient.query(`
+      CREATE TABLE IF NOT EXISTS standing_volunteers (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        full_name text NOT NULL,
+        phone_ciphertext text NOT NULL,
+        email text,
+        home_branch_or_church text NOT NULL,
+        primary_skill text NOT NULL,
+        preferred_department text NOT NULL,
+        verification_status text NOT NULL DEFAULT 'PENDING',
+        verification_note text,
+        emergency_contact_ciphertext text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS volunteer_deployments (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        volunteer_id uuid NOT NULL REFERENCES standing_volunteers(id) ON DELETE CASCADE,
+        department_code text NOT NULL,
+        team_name text NOT NULL,
+        role_title text NOT NULL,
+        is_team_leader boolean NOT NULL DEFAULT false,
+        badge_id uuid REFERENCES badges(id) ON DELETE SET NULL,
+        deployed_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (event_id, volunteer_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS duty_shifts (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        department_code text NOT NULL,
+        team_name text NOT NULL,
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE RESTRICT,
+        shift_title text NOT NULL,
+        shift_date date NOT NULL,
+        starts_at timestamptz NOT NULL,
+        ends_at timestamptz NOT NULL,
+        required_headcount integer NOT NULL CHECK (required_headcount >= 1),
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS duty_shift_assignments (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        shift_id uuid NOT NULL REFERENCES duty_shifts(id) ON DELETE CASCADE,
+        deployment_id uuid NOT NULL REFERENCES volunteer_deployments(id) ON DELETE CASCADE,
+        attendance_status text NOT NULL DEFAULT 'ASSIGNED',
+        checked_in_at timestamptz,
+        UNIQUE (shift_id, deployment_id)
+      );
+    `);
+
+    // Pillar 3: Accommodation & Transportation
+    await adminClient.query(`
+      CREATE TABLE IF NOT EXISTS accommodation_requests (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        delegate_id uuid NOT NULL REFERENCES delegates(id) ON DELETE CASCADE,
+        priority_tier text NOT NULL DEFAULT 'STANDARD',
+        requested_nights integer NOT NULL CHECK (requested_nights >= 1),
+        accessibility_requirement text,
+        status text NOT NULL DEFAULT 'PENDING',
+        allocated_room_id uuid REFERENCES hostel_rooms(id) ON DELETE SET NULL,
+        allocated_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (event_id, delegate_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS transport_schedules (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        route_title text NOT NULL,
+        vehicle_plate_or_code text NOT NULL,
+        vehicle_type text NOT NULL,
+        seat_capacity integer NOT NULL CHECK (seat_capacity >= 1),
+        origin_label text NOT NULL,
+        destination_venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE RESTRICT,
+        departure_at timestamptz NOT NULL,
+        driver_name text NOT NULL,
+        driver_phone text NOT NULL,
+        status text NOT NULL DEFAULT 'SCHEDULED',
+        actual_timestamp timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS transport_manifest_passengers (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        schedule_id uuid NOT NULL REFERENCES transport_schedules(id) ON DELETE CASCADE,
+        delegate_id uuid NOT NULL REFERENCES delegates(id) ON DELETE CASCADE,
+        direction text NOT NULL,
+        special_transport_requirement text,
+        boarded_at timestamptz,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (schedule_id, delegate_id)
+      );
+    `);
+
+    // Pillar 4: Event Command Centre (Status, Incidents, Medical, Lost&Found, Facility, Comms)
+    await adminClient.query(`
+      CREATE TABLE IF NOT EXISTS department_status_reports (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        department_code text NOT NULL,
+        status text NOT NULL DEFAULT 'REPORTING_PENDING',
+        headline text NOT NULL DEFAULT 'Awaiting operational check-in',
+        active_headcount integer NOT NULL DEFAULT 0,
+        open_blockers_count integer NOT NULL DEFAULT 0,
+        updated_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (event_id, department_code)
+      );
+
+      CREATE TABLE IF NOT EXISTS incidents (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE RESTRICT,
+        category text NOT NULL,
+        severity text NOT NULL,
+        status text NOT NULL DEFAULT 'OPEN',
+        title text NOT NULL,
+        operational_summary text NOT NULL,
+        resolution_summary text,
+        reported_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS security_confidential_notes (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        incident_id uuid NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+        witness_notes_ciphertext text NOT NULL,
+        recorded_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (incident_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS medical_dispatch_tickets (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE RESTRICT,
+        severity text NOT NULL,
+        dispatch_zone_summary text NOT NULL,
+        status text NOT NULL DEFAULT 'DISPATCHED',
+        created_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS medical_confidential_cases (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        ticket_id uuid NOT NULL UNIQUE REFERENCES medical_dispatch_tickets(id) ON DELETE CASCADE,
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        patient_name_ciphertext text NOT NULL,
+        patient_age_group text NOT NULL,
+        clinical_triage_ciphertext text NOT NULL,
+        treatment_ciphertext text,
+        recorded_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS lost_and_found_items (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE RESTRICT,
+        item_type text NOT NULL,
+        item_description text NOT NULL,
+        reporter_contact text NOT NULL,
+        status text NOT NULL DEFAULT 'OPEN',
+        claimant_summary text,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS facility_issues (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE RESTRICT,
+        issue_type text NOT NULL,
+        severity text NOT NULL,
+        status text NOT NULL DEFAULT 'OPEN',
+        description text NOT NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS emergency_broadcast_logs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        channel text NOT NULL,
+        audience_scope text NOT NULL,
+        recipient_count integer NOT NULL,
+        sms_credits_used integer NOT NULL DEFAULT 0,
+        whatsapp_credits_used integer NOT NULL DEFAULT 0,
+        provider_receipt_id text NOT NULL,
+        message_body text NOT NULL,
+        sent_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+    `);
+
+    // Pillar 5: Welfare & Resource Distribution
+    await adminClient.query(`
+      CREATE TABLE IF NOT EXISTS welfare_inventory_items (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        sku_code text NOT NULL,
+        item_name text NOT NULL,
+        category text NOT NULL,
+        unit_label text NOT NULL DEFAULT 'packs',
+        initial_quantity integer NOT NULL CHECK (initial_quantity >= 0),
+        remaining_quantity integer NOT NULL CHECK (remaining_quantity >= 0),
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (event_id, sku_code)
+      );
+
+      CREATE TABLE IF NOT EXISTS welfare_department_allocations (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        inventory_item_id uuid NOT NULL REFERENCES welfare_inventory_items(id) ON DELETE CASCADE,
+        target_department_code text NOT NULL,
+        quantity integer NOT NULL CHECK (quantity > 0),
+        purpose_note text NOT NULL,
+        allocated_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS welfare_distributions (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        inventory_item_id uuid NOT NULL REFERENCES welfare_inventory_items(id) ON DELETE RESTRICT,
+        badge_id uuid NOT NULL REFERENCES badges(id) ON DELETE RESTRICT,
+        subject_id uuid NOT NULL,
+        distribution_window text NOT NULL,
+        quantity integer NOT NULL CHECK (quantity > 0),
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE RESTRICT,
+        source_mode text NOT NULL DEFAULT 'ONLINE',
+        distributed_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        distributed_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (inventory_item_id, badge_id, distribution_window)
+      );
+
+      CREATE TABLE IF NOT EXISTS welfare_confidential_requests (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        request_category text NOT NULL,
+        beneficiary_name_ciphertext text NOT NULL,
+        beneficiary_phone_ciphertext text NOT NULL,
+        case_notes_ciphertext text NOT NULL,
+        approved_relief_amount_minor bigint NOT NULL DEFAULT 0 CHECK (approved_relief_amount_minor >= 0),
+        status text NOT NULL DEFAULT 'APPROVED',
+        recorded_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+    `);
+
+    // Pillar 6: Budgets, Expenditures, Offline Sync Receipts & Hash-Chained Audit Ledger
+    await adminClient.query(`
+      CREATE TABLE IF NOT EXISTS budget_lines (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        department_code text NOT NULL,
+        line_title text NOT NULL,
+        currency_code text NOT NULL DEFAULT 'NGN',
+        allocated_amount_minor bigint NOT NULL CHECK (allocated_amount_minor >= 0),
+        spent_approved_minor bigint NOT NULL DEFAULT 0 CHECK (spent_approved_minor >= 0),
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+
+      CREATE TABLE IF NOT EXISTS expenditure_records (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        budget_line_id uuid NOT NULL REFERENCES budget_lines(id) ON DELETE CASCADE,
+        department_code text NOT NULL,
+        vendor_or_payee text NOT NULL,
+        description text NOT NULL,
+        amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+        receipt_reference text NOT NULL,
+        approval_status text NOT NULL DEFAULT 'PENDING',
+        approved_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        review_note text,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        reviewed_at timestamptz
+      );
+
+      CREATE TABLE IF NOT EXISTS offline_sync_receipts (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        client_mutation_id uuid NOT NULL,
+        mutation_type text NOT NULL,
+        device_label text NOT NULL,
+        outcome text NOT NULL,
+        detail text NOT NULL,
+        synced_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        client_recorded_at timestamptz NOT NULL,
+        server_processed_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, client_mutation_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_events (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        sequence_no bigint NOT NULL,
+        prev_hash text NOT NULL,
+        entry_hash text NOT NULL,
+        actor_user_id uuid,
+        department_code text,
+        action text NOT NULL,
+        target_type text NOT NULL,
+        target_id text NOT NULL,
+        metadata_json jsonb NOT NULL DEFAULT '{}'::jsonb,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (tenant_id, sequence_no)
+      );
+    `);
+
+    // WORM Append-Only Enforcement Triggers on audit_events and offline_sync_receipts
+    await adminClient.query(`
+      CREATE OR REPLACE FUNCTION prevent_worm_mutation() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'WORM violation: % is append-only and cannot be modified or deleted', TG_TABLE_NAME;
+      END;
+      $$;
+
+      DROP TRIGGER IF EXISTS trg_audit_events_worm ON audit_events;
+      CREATE TRIGGER trg_audit_events_worm
+      BEFORE UPDATE OR DELETE ON audit_events
+      FOR EACH ROW EXECUTE FUNCTION prevent_worm_mutation();
+
+      DROP TRIGGER IF EXISTS trg_offline_sync_receipts_worm ON offline_sync_receipts;
+      CREATE TRIGGER trg_offline_sync_receipts_worm
+      BEFORE UPDATE OR DELETE ON offline_sync_receipts
+      FOR EACH ROW EXECUTE FUNCTION prevent_worm_mutation();
+    `);
+
+    // Audited SECURITY DEFINER Helpers for Pre-Auth Lookup, Audit Chain Locking & Privacy-Safe Executive Rollups
+    await adminClient.query(`
+      CREATE OR REPLACE FUNCTION lookup_org_for_auth(p_slug text)
+      RETURNS TABLE (
+        id uuid,
+        name text,
+        slug text,
+        wrapped_dek text,
+        primary_color_hex text
+      )
+      LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
+        SELECT o.id, o.name, o.slug, o.wrapped_dek, o.primary_color_hex
+        FROM organisations o
+        WHERE o.slug = lower(trim(p_slug))
+        LIMIT 1;
+      $$;
+
+      CREATE OR REPLACE FUNCTION lookup_public_portal_event(p_org_slug text, p_event_slug text)
+      RETURNS TABLE (
+        tenant_id uuid,
+        org_name text,
+        org_slug text,
+        portal_tagline text,
+        primary_color_hex text,
+        wrapped_dek text,
+        event_id uuid,
+        event_name text,
+        event_slug text,
+        theme text,
+        start_date text,
+        end_date text,
+        expected_attendance integer,
+        badge_public_key_spki text,
+        badge_private_key_ciphertext text
+      )
+      LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
+        SELECT
+          o.id AS tenant_id,
+          o.name AS org_name,
+          o.slug AS org_slug,
+          o.portal_tagline,
+          o.primary_color_hex,
+          o.wrapped_dek,
+          e.id AS event_id,
+          e.name AS event_name,
+          e.slug AS event_slug,
+          e.theme,
+          e.start_date::text,
+          e.end_date::text,
+          e.expected_attendance,
+          e.badge_public_key_spki,
+          e.badge_private_key_ciphertext
+        FROM organisations o
+        JOIN events e ON e.tenant_id = o.id
+        WHERE o.slug = lower(trim(p_org_slug))
+          AND e.slug = lower(trim(p_event_slug))
+          AND o.custom_portal_enabled = true
+          AND e.public_registration_open = true
+          AND e.status = 'ACTIVE'
+        LIMIT 1;
+      $$;
+
+      CREATE OR REPLACE FUNCTION acquire_audit_chain_head(p_tenant_id uuid)
+      RETURNS TABLE (next_seq bigint, prev_hash text)
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+      DECLARE
+        v_seq bigint;
+        v_hash text;
+      BEGIN
+        IF app_current_tenant_id() IS DISTINCT FROM p_tenant_id THEN
+          RAISE EXCEPTION 'Tenant mismatch acquiring audit chain head';
+        END IF;
+        SELECT o.audit_seq + 1, o.last_audit_hash
+        INTO v_seq, v_hash
+        FROM organisations o
+        WHERE o.id = p_tenant_id
+        FOR UPDATE;
+
+        IF v_seq IS NULL THEN
+          RAISE EXCEPTION 'Organisation not found for audit ledger';
+        END IF;
+
+        next_seq := v_seq;
+        prev_hash := v_hash;
+        RETURN NEXT;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION commit_audit_chain_head(
+        p_tenant_id uuid,
+        p_seq bigint,
+        p_entry_hash text
+      ) RETURNS void
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+      BEGIN
+        IF app_current_tenant_id() IS DISTINCT FROM p_tenant_id THEN
+          RAISE EXCEPTION 'Tenant mismatch committing audit chain head';
+        END IF;
+        UPDATE organisations
+        SET audit_seq = p_seq,
+            last_audit_hash = p_entry_hash
+        WHERE id = p_tenant_id;
+      END;
+      $$;
+
+      -- Principle #4 Privacy-Safe Executive Rollup:
+      -- Returns aggregated KPIs across confidential Medical & Welfare tables without
+      -- EVER exposing individual rows, names, or encrypted clinical/hardship notes.
+      CREATE OR REPLACE FUNCTION get_executive_confidential_rollups(p_event_id uuid)
+      RETURNS jsonb
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+      DECLARE
+        v_tenant_id uuid;
+        v_med_total bigint;
+        v_med_open bigint;
+        v_med_critical bigint;
+        v_med_by_age jsonb;
+        v_welfare_cases bigint;
+        v_welfare_relief_minor bigint;
+        v_welfare_by_cat jsonb;
+      BEGIN
+        IF app_current_mode() <> 'WORKSPACE' THEN
+          RAISE EXCEPTION 'Executive rollups require authenticated workspace session';
+        END IF;
+        v_tenant_id := app_current_tenant_id();
+        IF NOT EXISTS (
+          SELECT 1 FROM events e WHERE e.id = p_event_id AND e.tenant_id = v_tenant_id
+        ) THEN
+          RAISE EXCEPTION 'Event not found in active tenant';
+        END IF;
+
+        SELECT
+          COUNT(*),
+          COUNT(*) FILTER (WHERE status NOT IN ('STABILIZED', 'CLOSED')),
+          COUNT(*) FILTER (WHERE severity IN ('HIGH', 'CRITICAL'))
+        INTO v_med_total, v_med_open, v_med_critical
+        FROM medical_dispatch_tickets
+        WHERE tenant_id = v_tenant_id AND event_id = p_event_id;
+
+        SELECT COALESCE(jsonb_object_agg(patient_age_group, cnt), '{}'::jsonb)
+        INTO v_med_by_age
+        FROM (
+          SELECT patient_age_group, COUNT(*)::bigint AS cnt
+          FROM medical_confidential_cases
+          WHERE tenant_id = v_tenant_id AND event_id = p_event_id
+          GROUP BY patient_age_group
+        ) sub;
+
+        SELECT
+          COUNT(*),
+          COALESCE(SUM(approved_relief_amount_minor), 0)
+        INTO v_welfare_cases, v_welfare_relief_minor
+        FROM welfare_confidential_requests
+        WHERE tenant_id = v_tenant_id AND event_id = p_event_id;
+
+        SELECT COALESCE(jsonb_object_agg(request_category, cnt), '{}'::jsonb)
+        INTO v_welfare_by_cat
+        FROM (
+          SELECT request_category, COUNT(*)::bigint AS cnt
+          FROM welfare_confidential_requests
+          WHERE tenant_id = v_tenant_id AND event_id = p_event_id
+          GROUP BY request_category
+        ) sub2;
+
+        RETURN jsonb_build_object(
+          'medical', jsonb_build_object(
+            'totalCases', v_med_total,
+            'activeOpenCases', v_med_open,
+            'highOrCriticalCases', v_med_critical,
+            'casesByAgeGroup', v_med_by_age,
+            'privacyBoundary', 'AGGREGATED_ONLY_PII_REDACTED'
+          ),
+          'confidentialWelfare', jsonb_build_object(
+            'totalRequests', v_welfare_cases,
+            'approvedReliefAmountMinor', v_welfare_relief_minor,
+            'requestsByCategory', v_welfare_by_cat,
+            'privacyBoundary', 'AGGREGATED_ONLY_PII_REDACTED'
+          )
+        );
+      END;
+      $$;
+    `);
+
+    // Enable and FORCE Row Level Security across ALL tables
+    const allTables = [
+      'organisations',
+      'users',
+      'user_department_memberships',
+      'refresh_tokens',
+      'consumed_step_up_tokens',
+      'standing_departments',
+      'venues',
+      'hostel_rooms',
+      'sop_procedures',
+      'events',
+      'event_venues',
+      'event_sessions',
+      'delegates',
+      'badges',
+      'protocol_confidential_notes',
+      'attendance_checkins',
+      'standing_volunteers',
+      'volunteer_deployments',
+      'duty_shifts',
+      'duty_shift_assignments',
+      'accommodation_requests',
+      'transport_schedules',
+      'transport_manifest_passengers',
+      'department_status_reports',
+      'incidents',
+      'security_confidential_notes',
+      'medical_dispatch_tickets',
+      'medical_confidential_cases',
+      'lost_and_found_items',
+      'facility_issues',
+      'emergency_broadcast_logs',
+      'welfare_inventory_items',
+      'welfare_department_allocations',
+      'welfare_distributions',
+      'welfare_confidential_requests',
+      'budget_lines',
+      'expenditure_records',
+      'offline_sync_receipts',
+      'audit_events'
+    ];
+
+    for (const tbl of allTables) {
+      await adminClient.query(`ALTER TABLE ${tbl} ENABLE ROW LEVEL SECURITY;`);
+      await adminClient.query(`ALTER TABLE ${tbl} FORCE ROW LEVEL SECURITY;`);
+    }
+
+    // 1. organisations policy
+    await adminClient.query(`
+      DROP POLICY IF EXISTS rls_organisations ON organisations;
+      CREATE POLICY rls_organisations ON organisations
+        USING (
+          (app_current_mode() IN ('WORKSPACE', 'AUTH_SYSTEM') AND id = app_current_tenant_id())
+        )
+        WITH CHECK (
+          (app_current_mode() IN ('WORKSPACE', 'AUTH_SYSTEM') AND id = app_current_tenant_id())
+        );
+    `);
+
+    // 2. Auth tables (WORKSPACE + AUTH_SYSTEM within tenant)
+    for (const authTbl of [
+      'users',
+      'user_department_memberships',
+      'refresh_tokens',
+      'consumed_step_up_tokens',
+      'standing_departments'
+    ]) {
+      await adminClient.query(`
+        DROP POLICY IF EXISTS rls_${authTbl} ON ${authTbl};
+        CREATE POLICY rls_${authTbl} ON ${authTbl}
+          USING (
+            app_current_mode() IN ('WORKSPACE', 'AUTH_SYSTEM')
+            AND tenant_id = app_current_tenant_id()
+          )
+          WITH CHECK (
+            app_current_mode() IN ('WORKSPACE', 'AUTH_SYSTEM')
+            AND tenant_id = app_current_tenant_id()
+          );
+      `);
+    }
+
+    // 3. Standard Workspace Operational Tables (strict tenant isolation)
+    const standardWorkspaceTables = [
+      'venues',
+      'hostel_rooms',
+      'sop_procedures',
+      'events',
+      'event_venues',
+      'event_sessions',
+      'attendance_checkins',
+      'standing_volunteers',
+      'volunteer_deployments',
+      'duty_shifts',
+      'duty_shift_assignments',
+      'transport_schedules',
+      'transport_manifest_passengers',
+      'department_status_reports',
+      'incidents',
+      'medical_dispatch_tickets',
+      'lost_and_found_items',
+      'facility_issues',
+      'emergency_broadcast_logs',
+      'welfare_inventory_items',
+      'welfare_department_allocations',
+      'welfare_distributions',
+      'budget_lines',
+      'expenditure_records',
+      'offline_sync_receipts'
+    ];
+
+    for (const tbl of standardWorkspaceTables) {
+      await adminClient.query(`
+        DROP POLICY IF EXISTS rls_${tbl} ON ${tbl};
+        CREATE POLICY rls_${tbl} ON ${tbl}
+          USING (
+            app_current_mode() = 'WORKSPACE'
+            AND tenant_id = app_current_tenant_id()
+          )
+          WITH CHECK (
+            app_current_mode() = 'WORKSPACE'
+            AND tenant_id = app_current_tenant_id()
+          );
+      `);
+    }
+
+    // 4. Portal-participating tables (delegates, badges, accommodation_requests)
+    for (const portalTbl of ['delegates', 'badges', 'accommodation_requests']) {
+      await adminClient.query(`
+        DROP POLICY IF EXISTS rls_${portalTbl}_workspace ON ${portalTbl};
+        CREATE POLICY rls_${portalTbl}_workspace ON ${portalTbl}
+          USING (
+            app_current_mode() = 'WORKSPACE'
+            AND tenant_id = app_current_tenant_id()
+          )
+          WITH CHECK (
+            app_current_mode() = 'WORKSPACE'
+            AND tenant_id = app_current_tenant_id()
+          );
+
+        DROP POLICY IF EXISTS rls_${portalTbl}_public_portal ON ${portalTbl};
+        CREATE POLICY rls_${portalTbl}_public_portal ON ${portalTbl}
+          FOR INSERT
+          WITH CHECK (
+            app_current_mode() = 'PUBLIC_PORTAL'
+            AND tenant_id = app_current_tenant_id()
+            AND event_id = app_current_portal_event_id()
+          );
+      `);
+    }
+
+    // 5. audit_events: WORKSPACE + AUTH_SYSTEM can SELECT/INSERT; PUBLIC_PORTAL can blind-INSERT only
+    await adminClient.query(`
+      DROP POLICY IF EXISTS rls_audit_events_read ON audit_events;
+      CREATE POLICY rls_audit_events_read ON audit_events
+        FOR SELECT
+        USING (
+          app_current_mode() IN ('WORKSPACE', 'AUTH_SYSTEM')
+          AND tenant_id = app_current_tenant_id()
+        );
+
+      DROP POLICY IF EXISTS rls_audit_events_insert ON audit_events;
+      CREATE POLICY rls_audit_events_insert ON audit_events
+        FOR INSERT
+        WITH CHECK (
+          app_current_mode() IN ('WORKSPACE', 'AUTH_SYSTEM', 'PUBLIC_PORTAL')
+          AND tenant_id = app_current_tenant_id()
+        );
+    `);
+
+    // 6. STRICT DEPARTMENT-CONFIDENTIAL RLS TABLES (Principle #2 & #4)
+    const confidentialDeptTables: Array<{ table: string; dept: string }> = [
+      { table: 'medical_confidential_cases', dept: 'MEDICAL' },
+      { table: 'welfare_confidential_requests', dept: 'WELFARE' },
+      { table: 'protocol_confidential_notes', dept: 'PROTOCOL' },
+      { table: 'security_confidential_notes', dept: 'SECURITY' }
+    ];
+
+    for (const item of confidentialDeptTables) {
+      await adminClient.query(`
+        DROP POLICY IF EXISTS rls_${item.table}_dept ON ${item.table};
+        CREATE POLICY rls_${item.table}_dept ON ${item.table}
+          USING (
+            app_current_mode() = 'WORKSPACE'
+            AND tenant_id = app_current_tenant_id()
+            AND app_has_department('${item.dept}')
+          )
+          WITH CHECK (
+            app_current_mode() = 'WORKSPACE'
+            AND tenant_id = app_current_tenant_id()
+            AND app_has_department('${item.dept}')
+          );
+      `);
+    }
+
+    // Privilege Grants & WORM Revocations for convocation_app
+    await adminClient.query(`
+      GRANT USAGE ON SCHEMA public TO convocation_app;
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO convocation_app;
+      REVOKE UPDATE, DELETE ON TABLE audit_events FROM convocation_app;
+      REVOKE UPDATE, DELETE ON TABLE offline_sync_receipts FROM convocation_app;
+      GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO convocation_app;
+    `);
+
+    await adminClient.query('COMMIT');
+  } catch (err) {
+    await adminClient.query('ROLLBACK');
+    throw err;
+  }
+}

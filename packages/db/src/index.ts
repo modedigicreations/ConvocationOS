@@ -1,0 +1,141 @@
+import pg from 'pg';
+import type { DepartmentCode, OrgRole } from '@convocationos/contracts';
+import { runMigrations } from './migrations.js';
+
+export { runMigrations };
+
+const { Pool } = pg;
+
+export interface WorkspaceDbContext {
+  tenantId: string;
+  userId: string;
+  orgRole: OrgRole;
+  departments: readonly DepartmentCode[];
+}
+
+export interface PublicPortalDbContext {
+  tenantId: string;
+  eventId: string;
+}
+
+export class ConvocationDb {
+  private readonly adminPool: pg.Pool;
+  private readonly appPool: pg.Pool;
+
+  constructor(params: { adminConnectionString: string; appConnectionString: string }) {
+    this.adminPool = new Pool({
+      connectionString: params.adminConnectionString,
+      max: 5
+    });
+    this.appPool = new Pool({
+      connectionString: params.appConnectionString,
+      max: 20
+    });
+  }
+
+  async migrate(appRolePassword: string): Promise<void> {
+    const client = await this.adminPool.connect();
+    try {
+      await runMigrations(client, appRolePassword);
+    } finally {
+      client.release();
+    }
+  }
+
+  async withAuthSystemContext<T>(
+    tenantId: string,
+    fn: (client: pg.PoolClient) => Promise<T>
+  ): Promise<T> {
+    const client = await this.appPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SELECT set_config('app.mode', 'AUTH_SYSTEM', true)");
+      await client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', tenantId]);
+      await client.query("SELECT set_config('app.user_id', '', true)");
+      await client.query("SELECT set_config('app.org_role', '', true)");
+      await client.query("SELECT set_config('app.departments', '', true)");
+      await client.query("SELECT set_config('app.portal_event_id', '', true)");
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async withPreAuthQuery<T>(fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.appPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SELECT set_config('app.mode', 'NONE', true)");
+      await client.query("SELECT set_config('app.tenant_id', '', true)");
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async withWorkspaceContext<T>(
+    ctx: WorkspaceDbContext,
+    fn: (client: pg.PoolClient) => Promise<T>
+  ): Promise<T> {
+    const client = await this.appPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SELECT set_config('app.mode', 'WORKSPACE', true)");
+      await client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', ctx.tenantId]);
+      await client.query('SELECT set_config($1, $2, true)', ['app.user_id', ctx.userId]);
+      await client.query('SELECT set_config($1, $2, true)', ['app.org_role', ctx.orgRole]);
+      await client.query('SELECT set_config($1, $2, true)', [
+        'app.departments',
+        ctx.departments.join(',')
+      ]);
+      await client.query("SELECT set_config('app.portal_event_id', '', true)");
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async withPublicPortalContext<T>(
+    ctx: PublicPortalDbContext,
+    fn: (client: pg.PoolClient) => Promise<T>
+  ): Promise<T> {
+    const client = await this.appPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SELECT set_config('app.mode', 'PUBLIC_PORTAL', true)");
+      await client.query('SELECT set_config($1, $2, true)', ['app.tenant_id', ctx.tenantId]);
+      await client.query('SELECT set_config($1, $2, true)', ['app.portal_event_id', ctx.eventId]);
+      await client.query("SELECT set_config('app.user_id', '', true)");
+      await client.query("SELECT set_config('app.org_role', '', true)");
+      await client.query("SELECT set_config('app.departments', '', true)");
+      const result = await fn(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.appPool.end();
+    await this.adminPool.end();
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "convocationos-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ConvocationOS – Offline-First, Department-Isolated Operations Management Platform for Large Religious Gatherings and Major Events",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "test:security": "node --test tests/security/*.test.mjs",
+    "dev:api": "npm run start --workspace=@convocationos/api",
+    "dev:web": "npm run dev --workspace=@convocationos/web"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
+  }
+}

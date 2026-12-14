@@ -1,0 +1,30 @@
+{
+  "name": "@convocationos/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/main.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build"
+  },
+  "dependencies": {
+    "@convocationos/adapters": "*",
+    "@convocationos/contracts": "*",
+    "@convocationos/crypto": "*",
+    "@convocationos/db": "*",
+    "@nestjs/common": "^11.0.10",
+    "@nestjs/core": "^11.0.10",
+    "@nestjs/platform-express": "^11.0.10",
+    "helmet": "^8.0.0",
+    "jose": "^6.0.8",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.4",
+    "typescript": "^5.7.3"
+  }
+}
