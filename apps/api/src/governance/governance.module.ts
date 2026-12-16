@@ -33,6 +33,10 @@ import {
   DEPARTMENT_LABELS,
   DEPARTMENT_STATUS_LABELS,
   EscalateIncidentSchema,
+  classifyCrowdDensityBand,
+  CROWD_DENSITY_BANDS,
+  type CrowdDensityBand,
+  type VenueCategory,
   QrBadgeClaimsSchema,
   RecordWelfareDistributionSchema,
   ResolveLostAndFoundSchema,
@@ -297,6 +301,127 @@ export class GovernanceController {
           createdAt: c.created_at
         })),
         privacySafeConfidentialRollups: rollupRes.rows[0]?.rollup ?? {}
+      };
+    });
+  }
+
+  /**
+   * Live crowd-density & capacity safety board.
+   * Aggregates attendance check-ins into currently-active sessions per venue and
+   * compares against each venue's rated capacity, producing a density band so the
+   * Command Centre can act on crowd-crush risk before it becomes critical.
+   */
+  @RequirePermission('command:view')
+  @Get('events/:eventId/command-centre/occupancy')
+  async getCrowdSafetyBoard(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Req() req: AuthenticatedRequest
+  ) {
+    const p = req.principal!;
+    return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
+
+      const rows = await client.query<{
+        venue_id: string;
+        venue_name: string;
+        venue_code: string;
+        category: VenueCategory;
+        capacity: number;
+        active_session_count: string;
+        live_occupancy: string;
+        cumulative_checkins: string;
+      }>(
+        `WITH linked_venues AS (
+           SELECT v.id, v.name, v.code, v.category, v.capacity
+           FROM event_venues ev
+           JOIN venues v ON v.id = ev.venue_id
+           WHERE ev.tenant_id = $1 AND ev.event_id = $2
+         ),
+         active_sessions AS (
+           SELECT s.id AS session_id, s.venue_id
+           FROM event_sessions s
+           WHERE s.tenant_id = $1 AND s.event_id = $2
+             AND now() >= s.starts_at AND now() < s.ends_at
+         ),
+         live AS (
+           SELECT a.venue_id, COUNT(DISTINCT a.badge_id) AS live_occupancy
+           FROM attendance_checkins a
+           JOIN active_sessions s ON s.session_id = a.session_id
+           WHERE a.tenant_id = $1 AND a.event_id = $2
+           GROUP BY a.venue_id
+         ),
+         cumulative AS (
+           SELECT a.venue_id, COUNT(*) AS cumulative_checkins
+           FROM attendance_checkins a
+           WHERE a.tenant_id = $1 AND a.event_id = $2
+           GROUP BY a.venue_id
+         ),
+         session_counts AS (
+           SELECT venue_id, COUNT(*) AS active_session_count
+           FROM active_sessions
+           GROUP BY venue_id
+         )
+         SELECT lv.id AS venue_id, lv.name AS venue_name, lv.code AS venue_code,
+                lv.category, lv.capacity,
+                COALESCE(sc.active_session_count, 0)::text AS active_session_count,
+                COALESCE(live.live_occupancy, 0)::text AS live_occupancy,
+                COALESCE(cumulative.cumulative_checkins, 0)::text AS cumulative_checkins
+         FROM linked_venues lv
+         LEFT JOIN session_counts sc ON sc.venue_id = lv.id
+         LEFT JOIN live ON live.venue_id = lv.id
+         LEFT JOIN cumulative ON cumulative.venue_id = lv.id
+         ORDER BY lv.name ASC`,
+        [p.tenantId, eventId]
+      );
+
+      const venues = rows.rows.map((r) => {
+        const capacity = Number(r.capacity);
+        const liveOccupancy = Number(r.live_occupancy);
+        const utilizationPercent =
+          capacity > 0 ? Math.round((liveOccupancy / capacity) * 100) : 0;
+        return {
+          venueId: r.venue_id,
+          venueName: r.venue_name,
+          venueCode: r.venue_code,
+          category: r.category,
+          capacity,
+          activeSessionCount: Number(r.active_session_count),
+          liveOccupancy,
+          cumulativeCheckins: Number(r.cumulative_checkins),
+          utilizationPercent,
+          densityBand: classifyCrowdDensityBand(utilizationPercent)
+        };
+      });
+
+      // Sort most-at-risk first for the Command Centre board.
+      const bandRank = (b: CrowdDensityBand) => CROWD_DENSITY_BANDS.indexOf(b);
+      venues.sort(
+        (a, b) =>
+          bandRank(b.densityBand) - bandRank(a.densityBand) ||
+          b.utilizationPercent - a.utilizationPercent ||
+          a.venueName.localeCompare(b.venueName)
+      );
+
+      const totalCapacity = venues.reduce((s, v) => s + v.capacity, 0);
+      const totalLiveOccupancy = venues.reduce((s, v) => s + v.liveOccupancy, 0);
+      const highestBand: CrowdDensityBand = venues.reduce<CrowdDensityBand>(
+        (acc, v) => (bandRank(v.densityBand) > bandRank(acc) ? v.densityBand : acc),
+        'NORMAL'
+      );
+
+      return {
+        eventId,
+        generatedAtIso: new Date().toISOString(),
+        totalCapacity,
+        totalLiveOccupancy,
+        overallUtilizationPercent:
+          totalCapacity > 0 ? Math.round((totalLiveOccupancy / totalCapacity) * 100) : 0,
+        highestBand,
+        venuesInCriticalCount: venues.filter((v) => v.densityBand === 'CRITICAL').length,
+        venuesInHighOrCriticalCount: venues.filter(
+          (v) => v.densityBand === 'HIGH' || v.densityBand === 'CRITICAL'
+        ).length,
+        venues
       };
     });
   }
@@ -1702,6 +1827,198 @@ export class GovernanceController {
           chainValid: chainVerification.valid,
           brokenAtSequence: chainVerification.brokenAtSequence ?? null
         }
+      };
+    });
+  }
+
+  /**
+   * Year-over-year analytics across an event's clone lineage.
+   * Uses the `cloned_from_event_id` links (set when an event is duplicated) to
+   * assemble the connected family of recurring editions, computes the key
+   * operational metrics for each edition, and reports deltas against the prior
+   * edition — turning the per-event executive report into a longitudinal trend.
+   */
+  @RequirePermission('executive:view')
+  @Get('events/:eventId/executive-report/year-over-year')
+  async getYearOverYearReport(
+    @Param('eventId', ParseUUIDPipe) eventId: string,
+    @Req() req: AuthenticatedRequest
+  ) {
+    const p = req.principal!;
+    return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      await this.assertEventExists(client, p.tenantId, eventId);
+
+      // Walk the clone graph in both directions (ancestors and descendants)
+      // to collect every edition in this recurring event's lineage.
+      const lineageRes = await client.query<{
+        id: string;
+        name: string;
+        slug: string;
+        start_date: string;
+        end_date: string;
+        expected_attendance: number;
+        cloned_from_event_id: string | null;
+      }>(
+        `WITH RECURSIVE lineage AS (
+           SELECT e.id, e.cloned_from_event_id
+           FROM events e
+           WHERE e.id = $1 AND e.tenant_id = $2
+           UNION
+           SELECT e2.id, e2.cloned_from_event_id
+           FROM events e2
+           JOIN lineage l
+             ON (e2.id = l.cloned_from_event_id OR e2.cloned_from_event_id = l.id)
+           WHERE e2.tenant_id = $2
+         )
+         SELECT e.id, e.name, e.slug, e.start_date::text, e.end_date::text,
+                e.expected_attendance, e.cloned_from_event_id
+         FROM events e
+         JOIN lineage l ON l.id = e.id
+         WHERE e.tenant_id = $2
+         ORDER BY e.start_date ASC, e.created_at ASC`,
+        [eventId, p.tenantId]
+      );
+
+      const lineage = lineageRes.rows;
+      const ids = lineage.map((e) => e.id);
+
+      // Per-edition metric aggregates, all strictly tenant-scoped.
+      const delegatesAgg = await client.query<{
+        event_id: string;
+        total_registered: string;
+        vip_count: string;
+      }>(
+        `SELECT event_id, COUNT(*)::text AS total_registered,
+                COUNT(*) FILTER (WHERE category IN ('VIP', 'SPECIAL_GUEST', 'CLERGY'))::text AS vip_count
+         FROM delegates WHERE tenant_id = $1 AND event_id = ANY($2::uuid[])
+         GROUP BY event_id`,
+        [p.tenantId, ids]
+      );
+      const attendanceAgg = await client.query<{
+        event_id: string;
+        total_checkins: string;
+        unique_attendees: string;
+      }>(
+        `SELECT event_id, COUNT(*)::text AS total_checkins,
+                COUNT(DISTINCT badge_id)::text AS unique_attendees
+         FROM attendance_checkins WHERE tenant_id = $1 AND event_id = ANY($2::uuid[])
+         GROUP BY event_id`,
+        [p.tenantId, ids]
+      );
+      const incidentsAgg = await client.query<{
+        event_id: string;
+        total_incidents: string;
+        resolved_incidents: string;
+        high_or_critical: string;
+      }>(
+        `SELECT event_id, COUNT(*)::text AS total_incidents,
+                COUNT(*) FILTER (WHERE status = 'RESOLVED')::text AS resolved_incidents,
+                COUNT(*) FILTER (WHERE severity IN ('HIGH', 'CRITICAL'))::text AS high_or_critical
+         FROM incidents WHERE tenant_id = $1 AND event_id = ANY($2::uuid[])
+         GROUP BY event_id`,
+        [p.tenantId, ids]
+      );
+      const welfareAgg = await client.query<{
+        event_id: string;
+        redemptions: string;
+      }>(
+        `SELECT event_id, COUNT(*)::text AS redemptions
+         FROM welfare_distributions WHERE tenant_id = $1 AND event_id = ANY($2::uuid[])
+         GROUP BY event_id`,
+        [p.tenantId, ids]
+      );
+      const budgetAgg = await client.query<{
+        event_id: string;
+        allocated_minor: string;
+        spent_minor: string;
+      }>(
+        `SELECT event_id,
+                COALESCE(SUM(allocated_amount_minor), 0)::text AS allocated_minor,
+                COALESCE(SUM(spent_approved_minor), 0)::text AS spent_minor
+         FROM budget_lines WHERE tenant_id = $1 AND event_id = ANY($2::uuid[])
+         GROUP BY event_id`,
+        [p.tenantId, ids]
+      );
+
+      const byId = <R extends { event_id: string }>(res: { rows: R[] }) =>
+        new Map(res.rows.map((r) => [r.event_id, r]));
+      const delMap = byId(delegatesAgg);
+      const attMap = byId(attendanceAgg);
+      const incMap = byId(incidentsAgg);
+      const welMap = byId(welfareAgg);
+      const budMap = byId(budgetAgg);
+
+      const timeline = lineage.map((ev) => {
+        const del = delMap.get(ev.id);
+        const att = attMap.get(ev.id);
+        const inc = incMap.get(ev.id);
+        const wel = welMap.get(ev.id);
+        const bud = budMap.get(ev.id);
+        const totalRegistered = Number(del?.total_registered ?? 0);
+        const uniqueAttendees = Number(att?.unique_attendees ?? 0);
+        return {
+          eventId: ev.id,
+          name: ev.name,
+          slug: ev.slug,
+          startDate: ev.start_date,
+          endDate: ev.end_date,
+          isClone: ev.cloned_from_event_id !== null,
+          expectedAttendance: ev.expected_attendance,
+          metrics: {
+            totalRegisteredDelegates: totalRegistered,
+            vipAndClergyCount: Number(del?.vip_count ?? 0),
+            totalSessionCheckins: Number(att?.total_checkins ?? 0),
+            uniqueCheckedInAttendees: uniqueAttendees,
+            attendanceVsExpectedPercent:
+              ev.expected_attendance > 0
+                ? Math.round((uniqueAttendees / ev.expected_attendance) * 100)
+                : 0,
+            totalIncidents: Number(inc?.total_incidents ?? 0),
+            resolvedIncidents: Number(inc?.resolved_incidents ?? 0),
+            highOrCriticalIncidents: Number(inc?.high_or_critical ?? 0),
+            welfareRedemptions: Number(wel?.redemptions ?? 0),
+            budgetAllocatedMinor: Number(bud?.allocated_minor ?? 0),
+            budgetSpentApprovedMinor: Number(bud?.spent_minor ?? 0)
+          }
+        };
+      });
+
+      const pct = (curr: number, prev: number): number | null =>
+        prev > 0 ? Math.round(((curr - prev) / prev) * 100) : null;
+
+      const currentIndex = timeline.findIndex((t) => t.eventId === eventId);
+      const current = timeline[currentIndex];
+      const previous = currentIndex > 0 ? timeline[currentIndex - 1] : null;
+
+      const comparisonToPreviousEdition =
+        current && previous
+          ? {
+              previousEditionId: previous.eventId,
+              previousEditionName: previous.name,
+              registeredDelegatesDeltaPercent: pct(
+                current.metrics.totalRegisteredDelegates,
+                previous.metrics.totalRegisteredDelegates
+              ),
+              uniqueAttendeesDeltaPercent: pct(
+                current.metrics.uniqueCheckedInAttendees,
+                previous.metrics.uniqueCheckedInAttendees
+              ),
+              incidentsDeltaPercent: pct(
+                current.metrics.totalIncidents,
+                previous.metrics.totalIncidents
+              ),
+              budgetSpendDeltaPercent: pct(
+                current.metrics.budgetSpentApprovedMinor,
+                previous.metrics.budgetSpentApprovedMinor
+              )
+            }
+          : null;
+
+      return {
+        currentEventId: eventId,
+        editionsInLineage: timeline.length,
+        timeline,
+        comparisonToPreviousEdition
       };
     });
   }

@@ -4,6 +4,7 @@ import { AuthModule } from './auth/auth.module.js';
 import { OrganisationModule } from './organisation/organisation.module.js';
 import { OperationsModule } from './operations/operations.module.js';
 import { GovernanceModule } from './governance/governance.module.js';
+import { WhatsAppModule } from './whatsapp/whatsapp.module.js';
 
 @Controller('api/v1/health')
 export class HealthController {
@@ -23,7 +24,8 @@ export class HealthController {
     AuthModule,
     OrganisationModule,
     OperationsModule,
-    GovernanceModule
+    GovernanceModule,
+    WhatsAppModule
   ],
   controllers: [HealthController]
 })

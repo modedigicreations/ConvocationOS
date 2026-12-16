@@ -38,8 +38,12 @@ import {
   type OfflineSyncMutationReceipt,
   type QrBadgeClaims
 } from '@convocationos/contracts';
-import { signQrBadgeToken, verifyQrBadgeToken } from '@convocationos/crypto';
-import { renderPrintableBadgeSvg } from '@convocationos/adapters';
+import {
+  computePhoneBlindIndex,
+  signQrBadgeToken,
+  verifyQrBadgeToken
+} from '@convocationos/crypto';
+import { normalizeNigerianMsisdn, renderPrintableBadgeSvg } from '@convocationos/adapters';
 import {
   AuditLedgerService,
   ConvocationAuthGuard,
@@ -263,12 +267,19 @@ export class PublicPortalController {
       column: 'phone_ciphertext'
     });
 
+    // Keyed, tenant-scoped blind index so WhatsApp inbound can match this
+    // delegate by phone without ever storing/querying the plaintext number.
+    const phoneBlindIndex = computePhoneBlindIndex(
+      normalizeNigerianMsisdn(params.item.phone),
+      params.dek
+    );
+
     await client.query(
       `INSERT INTO delegates (
         id, tenant_id, event_id, badge_code, full_name, phone_ciphertext, email, gender,
         branch_or_church, category, accreditation_status, requires_accommodation,
-        special_needs_note, registration_channel, group_batch_ref
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+        special_needs_note, registration_channel, group_batch_ref, phone_blind_index
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
       [
         delegateId,
         params.tenantId,
@@ -284,7 +295,8 @@ export class PublicPortalController {
         params.item.requiresAccommodation,
         params.item.specialNeedsNote ?? null,
         params.channel,
-        params.groupBatchRef
+        params.groupBatchRef,
+        phoneBlindIndex
       ]
     );
 

@@ -778,6 +778,91 @@ export const OfflineSyncBatchSchema = z.object({
 
 export type OfflineSyncBatchInput = z.infer<typeof OfflineSyncBatchSchema>;
 
+// ============================================================================
+// WhatsApp Two-Way Delegate Self-Service Engagement
+// ============================================================================
+
+/** Supported self-service intents a delegate can trigger over WhatsApp. */
+export const WHATSAPP_INTENTS = ['HELP', 'ROOM', 'BUS', 'SCHEDULE', 'LOST', 'UNKNOWN'] as const;
+export type WhatsAppIntent = (typeof WHATSAPP_INTENTS)[number];
+
+/**
+ * Provider-neutral inbound WhatsApp message. Concrete providers (Meta Cloud API,
+ * Termii, Africa's Talking, ...) are normalised into this shape by the webhook
+ * adapter before the router sees them.
+ */
+export const WhatsAppInboundSchema = z.object({
+  fromPhone: z.string().trim().min(6).max(32),
+  text: z.string().trim().min(1).max(1000),
+  providerMessageId: z.string().trim().max(200).default(''),
+  receivedAtIso: z.string().datetime().optional()
+});
+
+export type WhatsAppInboundInput = z.infer<typeof WhatsAppInboundSchema>;
+
+// ============================================================================
+// Command Centre: Live Crowd-Density & Capacity Safety Board
+// ============================================================================
+
+export const CROWD_DENSITY_BANDS = ['NORMAL', 'WATCH', 'HIGH', 'CRITICAL'] as const;
+export type CrowdDensityBand = (typeof CROWD_DENSITY_BANDS)[number];
+
+/**
+ * Lower bound (inclusive) of utilisation percent for each density band.
+ * Crowd-crush risk at large gatherings rises sharply near capacity, so the
+ * HIGH/CRITICAL thresholds are deliberately conservative.
+ */
+export const CROWD_DENSITY_BAND_THRESHOLDS: Record<CrowdDensityBand, number> = {
+  NORMAL: 0,
+  WATCH: 70,
+  HIGH: 85,
+  CRITICAL: 95
+};
+
+export const CROWD_DENSITY_BAND_LABELS: Record<CrowdDensityBand, string> = {
+  NORMAL: 'Normal',
+  WATCH: 'Watch',
+  HIGH: 'High density',
+  CRITICAL: 'Critical — at/over capacity'
+};
+
+/** Classify a venue's live utilisation percent into a crowd-density band. */
+export function classifyCrowdDensityBand(utilizationPercent: number): CrowdDensityBand {
+  if (utilizationPercent >= CROWD_DENSITY_BAND_THRESHOLDS.CRITICAL) return 'CRITICAL';
+  if (utilizationPercent >= CROWD_DENSITY_BAND_THRESHOLDS.HIGH) return 'HIGH';
+  if (utilizationPercent >= CROWD_DENSITY_BAND_THRESHOLDS.WATCH) return 'WATCH';
+  return 'NORMAL';
+}
+
+export interface VenueOccupancySnapshot {
+  venueId: string;
+  venueName: string;
+  venueCode: string;
+  category: VenueCategory;
+  capacity: number;
+  activeSessionCount: number;
+  liveOccupancy: number;
+  cumulativeCheckins: number;
+  utilizationPercent: number;
+  densityBand: CrowdDensityBand;
+}
+
+export interface CrowdSafetyBoard {
+  eventId: string;
+  generatedAtIso: string;
+  totalCapacity: number;
+  totalLiveOccupancy: number;
+  overallUtilizationPercent: number;
+  highestBand: CrowdDensityBand;
+  venuesInCriticalCount: number;
+  venuesInHighOrCriticalCount: number;
+  venues: VenueOccupancySnapshot[];
+}
+
+// ============================================================================
+// Offline-First Batch Synchronisation Contract (outcome types)
+// ============================================================================
+
 export type OfflineSyncOutcomeStatus =
   | 'APPLIED'
   | 'IDEMPOTENT_REPLAY'

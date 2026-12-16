@@ -1,5 +1,5 @@
 import { sha256Hex } from '@convocationos/crypto';
-import type { BadgeCategory } from '@convocationos/contracts';
+import type { BadgeCategory, WhatsAppIntent } from '@convocationos/contracts';
 
 function escapeXml(raw: string): string {
   return raw
@@ -152,5 +152,184 @@ export class MeteredCommunicationDispatcher {
       whatsappCreditsConsumed: req.recipientCount,
       providerReceiptId: `WA-${Date.now()}-${req.recipientCount}`
     };
+  }
+}
+
+// ============================================================================
+// WhatsApp Two-Way Delegate Self-Service
+// ============================================================================
+
+/**
+ * Normalise a human-entered phone number to a canonical Nigerian-first E.164-ish
+ * form so that a number captured at registration and the sender id delivered by
+ * the WhatsApp provider produce the SAME blind index. Deterministic and pure.
+ */
+export function normalizeNigerianMsisdn(raw: string): string {
+  let digits = raw.replace(/[^\d+]/g, '');
+  if (digits.startsWith('+')) digits = digits.slice(1);
+  digits = digits.replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  // Local 0XXXXXXXXXX (11 digits) -> 234XXXXXXXXXX
+  if (digits.length === 11 && digits.startsWith('0')) {
+    digits = `234${digits.slice(1)}`;
+  } else if (digits.length === 10) {
+    // Bare 10-digit national number without trunk 0 -> assume NG mobile
+    digits = `234${digits}`;
+  }
+  return `+${digits}`;
+}
+
+export interface WhatsAppOutboundMessage {
+  toPhone: string;
+  body: string;
+}
+
+export interface WhatsAppSendResult {
+  providerMessageId: string;
+  accepted: boolean;
+}
+
+/**
+ * Provider-agnostic outbound WhatsApp transport. A production deployment swaps in
+ * a Meta Cloud API / Termii / Africa's Talking implementation; nothing else in
+ * the routing layer changes.
+ */
+export interface WhatsAppProvider {
+  readonly name: string;
+  send(message: WhatsAppOutboundMessage): Promise<WhatsAppSendResult>;
+}
+
+/**
+ * In-memory provider used for local dev and tests. Mirrors how
+ * MeteredCommunicationDispatcher already simulates dispatch: it records what it
+ * "sent" so callers/tests can assert on it, and never touches the network.
+ */
+export class SimulatedWhatsAppProvider implements WhatsAppProvider {
+  readonly name = 'SIMULATED';
+  readonly sent: WhatsAppOutboundMessage[] = [];
+
+  async send(message: WhatsAppOutboundMessage): Promise<WhatsAppSendResult> {
+    this.sent.push(message);
+    return {
+      providerMessageId: `WAOUT-${Date.now()}-${this.sent.length}`,
+      accepted: true
+    };
+  }
+}
+
+export interface ParsedWhatsAppCommand {
+  keyword: string | null;
+  intent: WhatsAppIntent;
+  argument: string;
+}
+
+const INTENT_SYNONYMS: Record<string, WhatsAppIntent> = {
+  HELP: 'HELP',
+  MENU: 'HELP',
+  HI: 'HELP',
+  HELLO: 'HELP',
+  START: 'HELP',
+  ROOM: 'ROOM',
+  BED: 'ROOM',
+  ACCOMMODATION: 'ROOM',
+  HOSTEL: 'ROOM',
+  LODGING: 'ROOM',
+  BUS: 'BUS',
+  TRANSPORT: 'BUS',
+  SHUTTLE: 'BUS',
+  RIDE: 'BUS',
+  SCHEDULE: 'SCHEDULE',
+  PROGRAM: 'SCHEDULE',
+  PROGRAMME: 'SCHEDULE',
+  SESSIONS: 'SCHEDULE',
+  AGENDA: 'SCHEDULE',
+  LOST: 'LOST',
+  FOUND: 'LOST',
+  MISSING: 'LOST'
+};
+
+/**
+ * Parse an inbound message of the form "<KEYWORD> <INTENT> <free text...>".
+ * The leading keyword identifies the event (one shared WhatsApp number serves
+ * all tenants). A keyword with no recognised intent word resolves to HELP so the
+ * delegate always gets a usable menu back.
+ */
+export function parseWhatsAppCommand(text: string): ParsedWhatsAppCommand {
+  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return { keyword: null, intent: 'HELP', argument: '' };
+  }
+  const keyword = tokens[0]!.toUpperCase();
+  if (tokens.length === 1) {
+    return { keyword, intent: 'HELP', argument: '' };
+  }
+  const intentWord = tokens[1]!.toUpperCase();
+  const intent = INTENT_SYNONYMS[intentWord];
+  if (!intent) {
+    return { keyword, intent: 'UNKNOWN', argument: tokens.slice(1).join(' ') };
+  }
+  return { keyword, intent, argument: tokens.slice(2).join(' ') };
+}
+
+export interface WhatsAppReplyContext {
+  eventName: string;
+  keyword: string;
+  delegateFirstName?: string | null;
+  accommodation?: { roomLabel: string; venueName: string; status: string } | null;
+  nextBus?: { routeTitle: string; departureAtIso: string; destinationVenue: string } | null;
+  upcomingSessions?: Array<{ title: string; venueName: string; startsAtIso: string }>;
+  lostItemReference?: string | null;
+}
+
+function helpMenu(ctx: WhatsAppReplyContext): string {
+  return [
+    `Welcome to ${ctx.eventName}. Reply with:`,
+    `• ${ctx.keyword} ROOM — your accommodation`,
+    `• ${ctx.keyword} BUS — your next shuttle`,
+    `• ${ctx.keyword} SCHEDULE — upcoming sessions`,
+    `• ${ctx.keyword} LOST <item> — report a lost item`
+  ].join('\n');
+}
+
+/** Compose the delegate-facing reply body for a routed intent. Pure. */
+export function composeWhatsAppReply(
+  intent: WhatsAppIntent,
+  matched: boolean,
+  ctx: WhatsAppReplyContext
+): string {
+  if (!matched && intent !== 'HELP') {
+    return [
+      `We could not match your number to a registered delegate for ${ctx.eventName}.`,
+      `Please register first, then try again, or reply "${ctx.keyword} HELP".`
+    ].join('\n');
+  }
+  const hi = ctx.delegateFirstName ? `Hi ${ctx.delegateFirstName}. ` : '';
+  switch (intent) {
+    case 'HELP':
+      return helpMenu(ctx);
+    case 'ROOM':
+      return ctx.accommodation
+        ? `${hi}Your accommodation: Room ${ctx.accommodation.roomLabel} at ${ctx.accommodation.venueName} (${ctx.accommodation.status}).`
+        : `${hi}You have no accommodation allocated yet. Please check with the Accommodation desk.`;
+    case 'BUS':
+      return ctx.nextBus
+        ? `${hi}Next shuttle: "${ctx.nextBus.routeTitle}" to ${ctx.nextBus.destinationVenue}, departing ${ctx.nextBus.departureAtIso}.`
+        : `${hi}You are not on an upcoming transport manifest. Please check with the Transport desk.`;
+    case 'SCHEDULE': {
+      const sessions = ctx.upcomingSessions ?? [];
+      if (sessions.length === 0) {
+        return `${hi}No upcoming sessions are scheduled right now.`;
+      }
+      return [`${hi}Upcoming sessions:`]
+        .concat(sessions.map((s) => `• ${s.title} — ${s.venueName} @ ${s.startsAtIso}`))
+        .join('\n');
+    }
+    case 'LOST':
+      return ctx.lostItemReference
+        ? `${hi}Your lost-item report has been logged. Lost & Found will reach out if it is matched.`
+        : `${hi}Please describe the lost item, e.g. "${ctx.keyword} LOST black backpack".`;
+    case 'UNKNOWN':
+    default:
+      return helpMenu(ctx);
   }
 }
