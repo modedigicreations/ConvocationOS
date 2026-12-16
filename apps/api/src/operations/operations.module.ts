@@ -1093,10 +1093,10 @@ export class OperationsController {
         if (clientRecordedMs > serverNowMs + 5 * 60_000) {
           outcome = 'REJECTED_STOCK_OR_RULE';
           detail = 'Client timestamp exceeds maximum allowed future clock skew (5 minutes)';
+        } else if (m.mutationType === 'ATTENDANCE_CHECKIN' && !p.permissions.has('attendance:checkin')) {
+          outcome = 'REJECTED_PERMISSION';
+          detail = 'Missing attendance:checkin permission for offline sync';
         } else if (m.mutationType === 'ATTENDANCE_CHECKIN') {
-          if (!p.permissions.has('attendance:checkin')) {
-            throw new ForbiddenException('Missing attendance:checkin permission for offline sync');
-          }
           const sessCheck = await client.query(
             'SELECT 1 FROM event_sessions WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
             [m.sessionId, eventId, p.tenantId]
@@ -1161,12 +1161,14 @@ export class OperationsController {
               }
             }
           }
+        } else if (
+          m.mutationType === 'VOLUNTEER_SHIFT_CHECKIN' &&
+          !p.permissions.has('volunteer:manage') &&
+          !p.permissions.has('attendance:checkin')
+        ) {
+          outcome = 'REJECTED_PERMISSION';
+          detail = 'Missing volunteer:manage or attendance:checkin permission for offline shift sync';
         } else if (m.mutationType === 'VOLUNTEER_SHIFT_CHECKIN') {
-          if (!p.permissions.has('volunteer:manage') && !p.permissions.has('attendance:checkin')) {
-            throw new ForbiddenException(
-              'Missing volunteer:manage or attendance:checkin permission for offline shift sync'
-            );
-          }
           const shiftOk = await client.query(
             'SELECT 1 FROM duty_shifts WHERE id = $1 AND event_id = $2 AND tenant_id = $3',
             [m.shiftId, eventId, p.tenantId]
@@ -1189,10 +1191,10 @@ export class OperationsController {
             );
             detail = `Shift attendance synced (${upd.rowCount ?? 0})`;
           }
+        } else if (m.mutationType === 'WELFARE_DISTRIBUTION' && !p.permissions.has('welfare:operate')) {
+          outcome = 'REJECTED_PERMISSION';
+          detail = 'Missing welfare:operate permission for offline sync';
         } else if (m.mutationType === 'WELFARE_DISTRIBUTION') {
-          if (!p.permissions.has('welfare:operate')) {
-            throw new ForbiddenException('Missing welfare:operate permission for offline sync');
-          }
           const venueOk = await this.isVenueLinkedToEvent(client, p.tenantId, eventId, m.venueId);
           if (!venueOk) {
             outcome = 'REJECTED_STOCK_OR_RULE';
@@ -1244,12 +1246,13 @@ export class OperationsController {
                     outcome = 'REJECTED_STOCK_OR_RULE';
                     detail = 'Insufficient remaining inventory stock or item not in event';
                   } else {
-                    await client.query(
+                    const distIns = await client.query(
                       `INSERT INTO welfare_distributions (
                         tenant_id, event_id, inventory_item_id, badge_id, subject_id,
                         distribution_window, quantity, venue_id, source_mode,
                         distributed_by_user_id, distributed_at
-                      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'OFFLINE_SYNC', $9, $10::timestamptz)`,
+                      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'OFFLINE_SYNC', $9, $10::timestamptz)
+                      ON CONFLICT (inventory_item_id, badge_id, distribution_window) DO NOTHING`,
                       [
                         p.tenantId,
                         eventId,
@@ -1263,16 +1266,29 @@ export class OperationsController {
                         m.clientRecordedAt
                       ]
                     );
-                    detail = `Distributed ${m.quantity} to ${claims.name}`;
+                    if (distIns.rowCount === 0) {
+                      // A concurrent redemption won the race after our dup-check and
+                      // stock decrement; restore the units we optimistically removed.
+                      await client.query(
+                        `UPDATE welfare_inventory_items
+                         SET remaining_quantity = remaining_quantity + $1
+                         WHERE id = $2 AND tenant_id = $3 AND event_id = $4`,
+                        [m.quantity, m.inventoryItemId, p.tenantId, eventId]
+                      );
+                      outcome = 'CONFLICT_DUPLICATE';
+                      detail = `Anti-double-dip: concurrent redemption already recorded for window ${m.distributionWindow}`;
+                    } else {
+                      detail = `Distributed ${m.quantity} to ${claims.name}`;
+                    }
                   }
                 }
               }
             }
           }
+        } else if (m.mutationType === 'FIELD_INCIDENT_LOG' && !p.permissions.has('command:operate')) {
+          outcome = 'REJECTED_PERMISSION';
+          detail = 'Missing command:operate permission for offline sync';
         } else if (m.mutationType === 'FIELD_INCIDENT_LOG') {
-          if (!p.permissions.has('command:operate')) {
-            throw new ForbiddenException('Missing command:operate permission for offline sync');
-          }
           if (!(await this.isVenueLinkedToEvent(client, p.tenantId, eventId, m.venueId))) {
             outcome = 'REJECTED_STOCK_OR_RULE';
             detail = 'Incident venue is not linked to this convention event';

@@ -4,6 +4,7 @@ import helmetImport from 'helmet';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module.js';
 import { RuntimeConfigService } from './security/security.module.js';
+import { PostgresExceptionFilter } from './pg-exception.filter.js';
 
 const helmetMiddleware =
   typeof helmetImport === 'function'
@@ -22,6 +23,7 @@ export async function createConvocationApiApp(): Promise<NestExpressApplication>
       crossOriginResourcePolicy: { policy: 'cross-origin' }
     })
   );
+  app.useGlobalFilters(new PostgresExceptionFilter());
   app.useBodyParser('json', { limit: '1mb' });
   app.enableCors({
     origin: [config.webOrigin, 'http://localhost:3300', 'http://127.0.0.1:3300'],

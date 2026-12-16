@@ -310,8 +310,9 @@ export class AuditLedgerService {
     await client.query(
       `INSERT INTO audit_events (
         tenant_id, sequence_no, prev_hash, entry_hash, actor_user_id,
-        department_code, action, target_type, target_id, metadata_json, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11::timestamptz)`,
+        department_code, action, target_type, target_id, metadata_json,
+        metadata_canonical, created_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12::timestamptz)`,
       [
         params.tenantId,
         sequenceNo,
@@ -322,6 +323,7 @@ export class AuditLedgerService {
         params.action,
         params.targetType,
         params.targetId,
+        metadataCanonicalJson,
         metadataCanonicalJson,
         createdAtIso
       ]

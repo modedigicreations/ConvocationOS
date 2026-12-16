@@ -645,6 +645,13 @@ export async function runMigrations(
       );
     `);
 
+    // Canonical audit metadata column: stores the EXACT HMAC-signed canonical JSON
+    // string, so chain verification never depends on a jsonb round-trip (which can
+    // renormalise numbers/keys and silently break the integrity check).
+    await adminClient.query(
+      'ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS metadata_canonical text;'
+    );
+
     // WORM Append-Only Enforcement Triggers on audit_events and offline_sync_receipts
     await adminClient.query(`
       CREATE OR REPLACE FUNCTION prevent_worm_mutation() RETURNS trigger

@@ -9,7 +9,10 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 import { computeTotpCode, verifyQrBadgeToken } from '../../packages/crypto/dist/index.js';
 
-const PG_BIN = '/opt/homebrew/bin';
+// Directory holding the PostgreSQL binaries (initdb, pg_ctl, postgres).
+// Overridable via PG_BIN so the suite runs on Linux/CI, not only on a
+// Homebrew macOS workstation (e.g. PG_BIN=/usr/lib/postgresql/16/bin).
+const PG_BIN = process.env.PG_BIN ?? '/opt/homebrew/bin';
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -1226,7 +1229,11 @@ test('ConvocationOS End-to-End Adversarial Security, Department Privacy RLS & Of
     assert.equal(offlineBypassAttempt.data.receipts[1].outcome, 'REJECTED_REVOKED_BADGE');
     assert.equal(offlineBypassAttempt.data.receipts[2].outcome, 'REJECTED_STOCK_OR_RULE');
 
-    // 7d. Read-only EXECUTIVE_VIEWER cannot sync VOLUNTEER_SHIFT_CHECKIN offline
+    // 7d. Read-only EXECUTIVE_VIEWER cannot sync VOLUNTEER_SHIFT_CHECKIN offline.
+    // An unauthorised mutation is rejected PER ITEM (REJECTED_PERMISSION) rather than
+    // failing the whole batch with 403: the write is still refused (security invariant),
+    // but one disallowed item can no longer wedge an offline device's outbox — the
+    // client can drop the rejected item and drain the rest of its queue.
     const viewerShiftSync = await jsonReq(
       baseUrl,
       `/api/v1/events/${eventA.id}/offline/sync`,
@@ -1247,7 +1254,8 @@ test('ConvocationOS End-to-End Adversarial Security, Department Privacy RLS & Of
         }
       }
     );
-    assert.equal(viewerShiftSync.status, 403);
+    assert.equal(viewerShiftSync.status, 201);
+    assert.equal(viewerShiftSync.data.receipts[0].outcome, 'REJECTED_PERMISSION');
 
     // 7e. Malformed UUID route param returns 400 Bad Request (not 500 PG syntax error)
     const badUuid = await jsonReq(baseUrl, '/api/v1/events/not-a-uuid/delegates', {

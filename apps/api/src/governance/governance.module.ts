@@ -1050,11 +1050,12 @@ export class GovernanceController {
       }
 
       const distId = randomUUID();
-      await client.query(
+      const distIns = await client.query(
         `INSERT INTO welfare_distributions (
           id, tenant_id, event_id, inventory_item_id, badge_id, subject_id,
           distribution_window, quantity, venue_id, source_mode, distributed_by_user_id
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'ONLINE', $10)`,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'ONLINE', $10)
+        ON CONFLICT (inventory_item_id, badge_id, distribution_window) DO NOTHING`,
         [
           distId,
           p.tenantId,
@@ -1068,6 +1069,19 @@ export class GovernanceController {
           p.userId
         ]
       );
+      if (distIns.rowCount === 0) {
+        // A concurrent request redeemed this window after our dup-check and stock
+        // decrement; restore the units and report a clean conflict (not a 500).
+        await client.query(
+          `UPDATE welfare_inventory_items
+           SET remaining_quantity = remaining_quantity + $1
+           WHERE id = $2 AND event_id = $3 AND tenant_id = $4`,
+          [input.quantity, input.inventoryItemId, eventId, p.tenantId]
+        );
+        throw new ConflictException(
+          `Beneficiary has already collected for distribution window ${input.distributionWindow}`
+        );
+      }
 
       return {
         distributionId: distId,
@@ -1580,10 +1594,11 @@ export class GovernanceController {
         target_type: string;
         target_id: string;
         metadata_json: Record<string, unknown>;
+        metadata_canonical: string | null;
         created_at: Date;
       }>(
         `SELECT sequence_no, prev_hash, entry_hash, actor_user_id, department_code,
-                action, target_type, target_id, metadata_json, created_at
+                action, target_type, target_id, metadata_json, metadata_canonical, created_at
          FROM audit_events WHERE tenant_id = $1 ORDER BY sequence_no ASC`,
         [p.tenantId]
       );
@@ -1607,7 +1622,9 @@ export class GovernanceController {
             action: r.action,
             targetType: r.target_type,
             targetId: r.target_id,
-            metadataCanonicalJson: JSON.stringify(sortedMeta),
+            // Prefer the exact HMAC-signed canonical string; fall back to the
+            // jsonb reconstruction only for rows written before that column existed.
+            metadataCanonicalJson: r.metadata_canonical ?? JSON.stringify(sortedMeta),
             createdAtIso: r.created_at.toISOString()
           };
         })
