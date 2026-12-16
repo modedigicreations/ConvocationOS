@@ -784,7 +784,8 @@ export type OfflineSyncOutcomeStatus =
   | 'CONFLICT_DUPLICATE'
   | 'REJECTED_INVALID_BADGE'
   | 'REJECTED_REVOKED_BADGE'
-  | 'REJECTED_STOCK_OR_RULE';
+  | 'REJECTED_STOCK_OR_RULE'
+  | 'REJECTED_PERMISSION';
 
 export interface OfflineSyncMutationReceipt {
   clientMutationId: string;
