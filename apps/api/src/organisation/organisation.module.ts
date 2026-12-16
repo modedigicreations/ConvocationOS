@@ -14,7 +14,7 @@ import {
   Req,
   UseGuards
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   CreateEventSchema,
   CreateEventSessionSchema,
@@ -59,6 +59,16 @@ function shiftDateStringByDays(ymd: string, deltaDays: number): string {
   const d = new Date(`${ymd}T00:00:00.000Z`);
   d.setUTCDate(d.getUTCDate() + deltaDays);
   return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Derive a short, human-shareable, globally-unique WhatsApp keyword from an
+ * event slug. Delegates text this as the first word so one shared WhatsApp
+ * number can route to the right event/tenant.
+ */
+function generateWhatsAppKeyword(slug: string): string {
+  const base = slug.replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 10) || 'EVENT';
+  return `${base}${randomBytes(3).toString('hex').toUpperCase()}`;
 }
 
 @UseGuards(ConvocationAuthGuard)
@@ -424,6 +434,7 @@ export class OrganisationController {
       keypair.privateKeyPkcs8Base64,
       `event-ed25519:${eventId}`
     );
+    const whatsappKeyword = generateWhatsAppKeyword(input.slug);
 
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
       const dup = await client.query('SELECT 1 FROM events WHERE tenant_id = $1 AND slug = $2', [
@@ -448,8 +459,8 @@ export class OrganisationController {
         `INSERT INTO events (
           id, tenant_id, name, slug, theme, start_date, end_date, expected_attendance,
           active_departments, public_registration_open, badge_public_key_spki,
-          badge_private_key_ciphertext, created_by_user_id
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+          badge_private_key_ciphertext, created_by_user_id, whatsapp_keyword
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
         [
           eventId,
           p.tenantId,
@@ -463,7 +474,8 @@ export class OrganisationController {
           input.publicRegistrationOpen,
           keypair.publicKeySpkiBase64,
           wrappedPriv,
-          p.userId
+          p.userId,
+          whatsappKeyword
         ]
       );
 
@@ -503,7 +515,8 @@ export class OrganisationController {
         expectedAttendance: input.expectedAttendance,
         activeDepartments: input.activeDepartments,
         publicRegistrationOpen: input.publicRegistrationOpen,
-        badgePublicKeySpki: keypair.publicKeySpkiBase64
+        badgePublicKeySpki: keypair.publicKeySpkiBase64,
+        whatsappKeyword
       };
     });
   }
@@ -525,10 +538,11 @@ export class OrganisationController {
         badge_public_key_spki: string;
         cloned_from_event_id: string | null;
         status: string;
+        whatsapp_keyword: string | null;
       }>(
         `SELECT id, name, slug, theme, start_date::text, end_date::text, expected_attendance,
                 active_departments, public_registration_open, badge_public_key_spki,
-                cloned_from_event_id, status
+                cloned_from_event_id, status, whatsapp_keyword
          FROM events WHERE tenant_id = $1 ORDER BY start_date DESC, created_at DESC`,
         [p.tenantId]
       );
@@ -544,7 +558,8 @@ export class OrganisationController {
         publicRegistrationOpen: e.public_registration_open,
         badgePublicKeySpki: e.badge_public_key_spki,
         clonedFromEventId: e.cloned_from_event_id,
-        status: e.status
+        status: e.status,
+        whatsappKeyword: e.whatsapp_keyword
       }));
     });
   }
@@ -657,6 +672,7 @@ export class OrganisationController {
       keypair.privateKeyPkcs8Base64,
       `event-ed25519:${newEventId}`
     );
+    const whatsappKeyword = generateWhatsAppKeyword(input.newSlug);
 
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
       const srcRes = await client.query<{
@@ -690,8 +706,8 @@ export class OrganisationController {
         `INSERT INTO events (
           id, tenant_id, name, slug, theme, start_date, end_date, expected_attendance,
           active_departments, public_registration_open, badge_public_key_spki,
-          badge_private_key_ciphertext, cloned_from_event_id, created_by_user_id
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+          badge_private_key_ciphertext, cloned_from_event_id, created_by_user_id, whatsapp_keyword
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
         [
           newEventId,
           p.tenantId,
@@ -706,7 +722,8 @@ export class OrganisationController {
           keypair.publicKeySpkiBase64,
           wrappedPriv,
           sourceEventId,
-          p.userId
+          p.userId,
+          whatsappKeyword
         ]
       );
 
@@ -849,6 +866,7 @@ export class OrganisationController {
         slug: input.newSlug,
         clonedFromEventId: sourceEventId,
         badgePublicKeySpki: keypair.publicKeySpkiBase64,
+        whatsappKeyword,
         copiedSummary: {
           sessions: copiedSessions,
           shiftTemplates: copiedShiftTemplates,

@@ -31,6 +31,21 @@ export function generateOpaqueToken(byteLength = 32): string {
   return randomBytes(byteLength).toString('base64url');
 }
 
+/**
+ * Deterministic, tenant-scoped blind index for a phone number.
+ *
+ * Phone numbers are stored only as per-tenant AES-256-GCM ciphertext, so they
+ * cannot be queried by plaintext. This HMAC (keyed by the tenant DEK) lets the
+ * WhatsApp inbound router find the delegate who sent a message WITHOUT ever
+ * persisting the plaintext phone or enabling cross-tenant correlation: the same
+ * phone yields different indexes under different tenants' DEKs.
+ */
+export function computePhoneBlindIndex(normalizedPhone: string, dek: Buffer): string {
+  return createHmac('sha256', dek)
+    .update(`phone-blind-index:v1:${normalizedPhone}`)
+    .digest('hex');
+}
+
 // ============================================================================
 // 1. Password Hashing (scrypt + timing-safe dummy verification)
 // ============================================================================

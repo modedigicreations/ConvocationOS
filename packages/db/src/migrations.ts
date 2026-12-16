@@ -645,6 +645,37 @@ export async function runMigrations(
       );
     `);
 
+    // WhatsApp Two-Way Delegate Self-Service Engagement
+    await adminClient.query(`
+      -- Keyed, tenant-scoped blind index so inbound messages can be matched to a
+      -- delegate without storing/querying the plaintext phone (which is encrypted).
+      ALTER TABLE delegates ADD COLUMN IF NOT EXISTS phone_blind_index text;
+      CREATE INDEX IF NOT EXISTS idx_delegates_phone_blind_index
+        ON delegates (tenant_id, event_id, phone_blind_index);
+
+      -- Globally-unique keyword that routes an inbound message (on one shared
+      -- WhatsApp number) to the owning event/tenant.
+      ALTER TABLE events ADD COLUMN IF NOT EXISTS whatsapp_keyword text;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_events_whatsapp_keyword
+        ON events (whatsapp_keyword) WHERE whatsapp_keyword IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS whatsapp_inbound_messages (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        from_phone_blind_index text NOT NULL,
+        provider_message_id text NOT NULL DEFAULT '',
+        inbound_text text NOT NULL,
+        intent text NOT NULL,
+        matched_delegate_id uuid REFERENCES delegates(id) ON DELETE SET NULL,
+        reply_body text NOT NULL,
+        whatsapp_credits_used integer NOT NULL DEFAULT 0,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_whatsapp_inbound_event
+        ON whatsapp_inbound_messages (tenant_id, event_id, created_at DESC);
+    `);
+
     // Canonical audit metadata column: stores the EXACT HMAC-signed canonical JSON
     // string, so chain verification never depends on a jsonb round-trip (which can
     // renormalise numbers/keys and silently break the integrity check).
@@ -855,6 +886,179 @@ export async function runMigrations(
       $$;
     `);
 
+    // WhatsApp inbound routing helpers (SECURITY DEFINER, owner = superuser so
+    // they bypass RLS; every function enforces tenant/event scoping via explicit
+    // params and never trusts ambient session context — mirrors the public
+    // portal lookup pattern). The inbound webhook is unauthenticated, so all
+    // operational reads/writes for it go through these functions.
+    await adminClient.query(`
+      CREATE OR REPLACE FUNCTION resolve_whatsapp_event(p_keyword text)
+      RETURNS TABLE (
+        tenant_id uuid,
+        event_id uuid,
+        event_name text,
+        org_name text,
+        wrapped_dek text,
+        whatsapp_credits integer
+      )
+      LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
+        SELECT o.id AS tenant_id, e.id AS event_id, e.name AS event_name,
+               o.name AS org_name, o.wrapped_dek, o.whatsapp_credits_balance
+        FROM events e
+        JOIN organisations o ON o.id = e.tenant_id
+        WHERE e.whatsapp_keyword = upper(trim(p_keyword))
+          AND e.status = 'ACTIVE'
+        LIMIT 1;
+      $$;
+
+      CREATE OR REPLACE FUNCTION whatsapp_delegate_summary(p_event_id uuid, p_blind_index text)
+      RETURNS jsonb
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+      DECLARE
+        v_tenant uuid;
+        v_delegate_id uuid;
+        v_full_name text;
+        v_acc jsonb;
+        v_bus jsonb;
+      BEGIN
+        IF p_blind_index IS NULL OR p_blind_index = '' THEN RETURN NULL; END IF;
+        SELECT tenant_id INTO v_tenant FROM events WHERE id = p_event_id;
+        IF v_tenant IS NULL THEN RETURN NULL; END IF;
+
+        SELECT id, full_name INTO v_delegate_id, v_full_name
+        FROM delegates
+        WHERE tenant_id = v_tenant AND event_id = p_event_id
+          AND phone_blind_index = p_blind_index
+        ORDER BY created_at ASC
+        LIMIT 1;
+
+        IF v_delegate_id IS NULL THEN RETURN NULL; END IF;
+
+        SELECT jsonb_build_object('roomLabel', hr.room_label, 'venueName', v.name, 'status', ar.status)
+        INTO v_acc
+        FROM accommodation_requests ar
+        JOIN hostel_rooms hr ON hr.id = ar.allocated_room_id
+        JOIN venues v ON v.id = hr.venue_id
+        WHERE ar.tenant_id = v_tenant AND ar.event_id = p_event_id
+          AND ar.delegate_id = v_delegate_id AND ar.allocated_room_id IS NOT NULL
+        LIMIT 1;
+
+        SELECT jsonb_build_object(
+                 'routeTitle', ts.route_title,
+                 'departureAtIso', to_char(ts.departure_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                 'destinationVenue', v.name)
+        INTO v_bus
+        FROM transport_manifest_passengers tmp
+        JOIN transport_schedules ts ON ts.id = tmp.schedule_id
+        JOIN venues v ON v.id = ts.destination_venue_id
+        WHERE tmp.tenant_id = v_tenant AND tmp.event_id = p_event_id
+          AND tmp.delegate_id = v_delegate_id AND ts.departure_at >= now()
+        ORDER BY ts.departure_at ASC
+        LIMIT 1;
+
+        RETURN jsonb_build_object(
+          'delegateId', v_delegate_id,
+          'fullName', v_full_name,
+          'accommodation', v_acc,
+          'nextBus', v_bus
+        );
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION whatsapp_event_schedule(p_event_id uuid)
+      RETURNS jsonb
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+      DECLARE
+        v_tenant uuid;
+        v_sessions jsonb;
+      BEGIN
+        SELECT tenant_id INTO v_tenant FROM events WHERE id = p_event_id;
+        IF v_tenant IS NULL THEN RETURN '[]'::jsonb; END IF;
+        SELECT COALESCE(jsonb_agg(obj ORDER BY starts_at ASC), '[]'::jsonb)
+        INTO v_sessions
+        FROM (
+          SELECT jsonb_build_object(
+                   'title', s.title,
+                   'venueName', v.name,
+                   'startsAtIso', to_char(s.starts_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) AS obj,
+                 s.starts_at
+          FROM event_sessions s
+          JOIN venues v ON v.id = s.venue_id
+          WHERE s.tenant_id = v_tenant AND s.event_id = p_event_id AND s.ends_at >= now()
+          ORDER BY s.starts_at ASC
+          LIMIT 5
+        ) sub;
+        RETURN v_sessions;
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION whatsapp_commit_interaction(
+        p_tenant_id uuid,
+        p_event_id uuid,
+        p_from_blind_index text,
+        p_matched_delegate_id uuid,
+        p_intent text,
+        p_inbound_text text,
+        p_reply_body text,
+        p_provider_message_id text,
+        p_lost_description text,
+        p_charge_credit boolean
+      ) RETURNS jsonb
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+      DECLARE
+        v_remaining integer;
+        v_charged integer := 0;
+        v_lost_id uuid := NULL;
+        v_venue uuid;
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM events WHERE id = p_event_id AND tenant_id = p_tenant_id) THEN
+          RAISE EXCEPTION 'WhatsApp interaction tenant/event mismatch';
+        END IF;
+
+        IF p_charge_credit THEN
+          UPDATE organisations
+            SET whatsapp_credits_balance = whatsapp_credits_balance - 1
+            WHERE id = p_tenant_id AND whatsapp_credits_balance > 0
+            RETURNING whatsapp_credits_balance INTO v_remaining;
+          IF FOUND THEN v_charged := 1; END IF;
+        END IF;
+        IF v_remaining IS NULL THEN
+          SELECT whatsapp_credits_balance INTO v_remaining FROM organisations WHERE id = p_tenant_id;
+        END IF;
+
+        IF p_intent = 'LOST' AND p_lost_description IS NOT NULL
+           AND length(trim(p_lost_description)) > 0 THEN
+          SELECT venue_id INTO v_venue FROM event_venues
+            WHERE tenant_id = p_tenant_id AND event_id = p_event_id
+            ORDER BY venue_id ASC LIMIT 1;
+          IF v_venue IS NOT NULL THEN
+            INSERT INTO lost_and_found_items (
+              tenant_id, event_id, venue_id, item_type, item_description, reporter_contact, status
+            ) VALUES (
+              p_tenant_id, p_event_id, v_venue, 'LOST_REPORT',
+              left(p_lost_description, 240), 'WhatsApp self-service', 'OPEN'
+            ) RETURNING id INTO v_lost_id;
+          END IF;
+        END IF;
+
+        INSERT INTO whatsapp_inbound_messages (
+          tenant_id, event_id, from_phone_blind_index, provider_message_id,
+          inbound_text, intent, matched_delegate_id, reply_body, whatsapp_credits_used
+        ) VALUES (
+          p_tenant_id, p_event_id, p_from_blind_index, COALESCE(p_provider_message_id, ''),
+          left(p_inbound_text, 1000), p_intent, p_matched_delegate_id,
+          left(p_reply_body, 2000), v_charged
+        );
+
+        RETURN jsonb_build_object(
+          'creditsCharged', v_charged,
+          'creditsRemaining', v_remaining,
+          'lostItemId', v_lost_id
+        );
+      END;
+      $$;
+    `);
+
     // Enable and FORCE Row Level Security across ALL tables
     const allTables = [
       'organisations',
@@ -895,7 +1099,8 @@ export async function runMigrations(
       'budget_lines',
       'expenditure_records',
       'offline_sync_receipts',
-      'audit_events'
+      'audit_events',
+      'whatsapp_inbound_messages'
     ];
 
     for (const tbl of allTables) {
@@ -1021,6 +1226,20 @@ export async function runMigrations(
         FOR INSERT
         WITH CHECK (
           app_current_mode() IN ('WORKSPACE', 'AUTH_SYSTEM', 'PUBLIC_PORTAL')
+          AND tenant_id = app_current_tenant_id()
+        );
+    `);
+
+    // 5b. whatsapp_inbound_messages: WORKSPACE may SELECT within its tenant (for
+    // the Command Centre inbound log). Writes happen ONLY via SECURITY DEFINER
+    // routing functions (owner bypasses RLS), so no INSERT policy is granted to
+    // the app role — a direct insert by convocation_app is denied by default.
+    await adminClient.query(`
+      DROP POLICY IF EXISTS rls_whatsapp_inbound_read ON whatsapp_inbound_messages;
+      CREATE POLICY rls_whatsapp_inbound_read ON whatsapp_inbound_messages
+        FOR SELECT
+        USING (
+          app_current_mode() = 'WORKSPACE'
           AND tenant_id = app_current_tenant_id()
         );
     `);

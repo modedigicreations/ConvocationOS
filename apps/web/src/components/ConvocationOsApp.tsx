@@ -2,12 +2,15 @@
 
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
+  CROWD_DENSITY_BAND_LABELS,
   DEPARTMENT_CODES,
   DEPARTMENT_LABELS,
   DEPARTMENT_STATUSES,
   DEPARTMENT_STATUS_LABELS,
   ORG_ROLES,
   VENUE_CATEGORIES,
+  type CrowdDensityBand,
+  type CrowdSafetyBoard,
   type DepartmentCode,
   type DepartmentStatus,
   type OfflineMutation,
@@ -83,6 +86,17 @@ function statusPillClass(status: string): string {
   return 'pill pill-pending';
 }
 
+function densityPillClass(band: CrowdDensityBand): string {
+  if (band === 'CRITICAL' || band === 'HIGH') return 'pill pill-critical';
+  if (band === 'WATCH') return 'pill pill-attention';
+  return 'pill pill-operational';
+}
+
+function formatSignedPercent(delta: number | null): string {
+  if (delta === null) return '—';
+  return `${delta >= 0 ? '+' : ''}${delta}%`;
+}
+
 export function ConvocationOsApp() {
   const uid = useId();
   const [entryMode, setEntryMode] = useState<'workspace' | 'public_portal'>('workspace');
@@ -133,6 +147,7 @@ export function ConvocationOsApp() {
       expectedAttendance: number;
       badgePublicKeySpki: string;
       clonedFromEventId: string | null;
+      whatsappKeyword: string | null;
     }>
   >([]);
   const [selectedEventId, setSelectedEventId] = useState<string>('');
@@ -191,6 +206,17 @@ export function ConvocationOsApp() {
       messageBody: string;
     }>;
   } | null>(null);
+  const [crowdSafetyBoard, setCrowdSafetyBoard] = useState<CrowdSafetyBoard | null>(null);
+  const [whatsappInboundLog, setWhatsappInboundLog] = useState<
+    Array<{
+      id: string;
+      intent: string;
+      matched: boolean;
+      replyBody: string;
+      whatsappCreditsUsed: number;
+      createdAt: string;
+    }>
+  >([]);
   const [delegates, setDelegates] = useState<
     Array<{
       id: string;
@@ -360,6 +386,40 @@ export function ConvocationOsApp() {
       chainValid: boolean;
     };
   } | null>(null);
+  const [yearOverYearReport, setYearOverYearReport] = useState<{
+    currentEventId: string;
+    editionsInLineage: number;
+    timeline: Array<{
+      eventId: string;
+      name: string;
+      slug: string;
+      startDate: string;
+      endDate: string;
+      isClone: boolean;
+      expectedAttendance: number;
+      metrics: {
+        totalRegisteredDelegates: number;
+        vipAndClergyCount: number;
+        totalSessionCheckins: number;
+        uniqueCheckedInAttendees: number;
+        attendanceVsExpectedPercent: number;
+        totalIncidents: number;
+        resolvedIncidents: number;
+        highOrCriticalIncidents: number;
+        welfareRedemptions: number;
+        budgetAllocatedMinor: number;
+        budgetSpentApprovedMinor: number;
+      };
+    }>;
+    comparisonToPreviousEdition: {
+      previousEditionId: string;
+      previousEditionName: string;
+      registeredDelegatesDeltaPercent: number | null;
+      uniqueAttendeesDeltaPercent: number | null;
+      incidentsDeltaPercent: number | null;
+      budgetSpendDeltaPercent: number | null;
+    } | null;
+  } | null>(null);
   const [staffList, setStaffList] = useState<
     Array<{
       id: string;
@@ -524,6 +584,8 @@ export function ConvocationOsApp() {
       const [
         sessList,
         cmdSnap,
+        crowdBoard,
+        waLog,
         delList,
         attSnap,
         depList,
@@ -535,6 +597,10 @@ export function ConvocationOsApp() {
       ] = await Promise.all([
         apiFetch<typeof sessions>(`/api/v1/events/${eventId}/sessions`),
         apiFetch<NonNullable<typeof commandSnapshot>>(`/api/v1/events/${eventId}/command-centre`),
+        apiFetch<NonNullable<typeof crowdSafetyBoard>>(
+          `/api/v1/events/${eventId}/command-centre/occupancy`
+        ),
+        apiFetch<typeof whatsappInboundLog>(`/api/v1/events/${eventId}/whatsapp/inbound-log`),
         apiFetch<typeof delegates>(`/api/v1/events/${eventId}/delegates`),
         apiFetch<NonNullable<typeof attendanceSummary>>(`/api/v1/events/${eventId}/attendance`),
         apiFetch<typeof deployments>(`/api/v1/events/${eventId}/volunteers/deployments`),
@@ -547,6 +613,8 @@ export function ConvocationOsApp() {
 
       setSessions(sessList);
       setCommandSnapshot(cmdSnap);
+      setCrowdSafetyBoard(crowdBoard);
+      setWhatsappInboundLog(waLog);
       setDelegates(delList);
       setAttendanceSummary(attSnap);
       setDeployments(depList);
@@ -564,14 +632,18 @@ export function ConvocationOsApp() {
         session.user.orgRole === 'OPERATIONS_DIRECTOR' ||
         session.user.orgRole === 'EXECUTIVE_VIEWER'
       ) {
-        const [budList, expList, execRep] = await Promise.all([
+        const [budList, expList, execRep, yoy] = await Promise.all([
           apiFetch<typeof budgets>(`/api/v1/events/${eventId}/budgets`),
           apiFetch<typeof expenditures>(`/api/v1/events/${eventId}/expenditures`),
-          apiFetch<NonNullable<typeof executiveReport>>(`/api/v1/events/${eventId}/executive-report`)
+          apiFetch<NonNullable<typeof executiveReport>>(`/api/v1/events/${eventId}/executive-report`),
+          apiFetch<NonNullable<typeof yearOverYearReport>>(
+            `/api/v1/events/${eventId}/executive-report/year-over-year`
+          )
         ]);
         setBudgets(budList);
         setExpenditures(expList);
         setExecutiveReport(execRep);
+        setYearOverYearReport(yoy);
       }
 
       // Strictly department-isolated confidential endpoints
@@ -1934,6 +2006,172 @@ export function ConvocationOsApp() {
                           </button>
                         </form>
                       </div>
+
+                      <div className="card">
+                        <h2>Live Crowd-Density &amp; Capacity Safety Board</h2>
+                        <p className="field-hint">
+                          Live venue occupancy from active-session check-ins. The most-at-risk
+                          venues are listed first so Command can redirect flow before a crush risk
+                          develops.
+                        </p>
+                        {crowdSafetyBoard && crowdSafetyBoard.venues.length > 0 ? (
+                          <>
+                            <div className="grid-3" style={{ marginBlockEnd: '1rem' }}>
+                              <div className="card">
+                                <div className="field-hint">Overall Occupancy</div>
+                                <div className="kpi-value">
+                                  {crowdSafetyBoard.overallUtilizationPercent}%
+                                </div>
+                                <div className="field-hint">
+                                  {crowdSafetyBoard.totalLiveOccupancy} live /{' '}
+                                  {crowdSafetyBoard.totalCapacity} capacity
+                                </div>
+                              </div>
+                              <div className="card">
+                                <div className="field-hint">Highest Venue Band</div>
+                                <div className="kpi-value">
+                                  <span className={densityPillClass(crowdSafetyBoard.highestBand)}>
+                                    {CROWD_DENSITY_BAND_LABELS[crowdSafetyBoard.highestBand]}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="card">
+                                <div className="field-hint">Venues at High / Critical</div>
+                                <div className="kpi-value">
+                                  {crowdSafetyBoard.venuesInHighOrCriticalCount}
+                                </div>
+                                <div className="field-hint">
+                                  {crowdSafetyBoard.venuesInCriticalCount} at/over capacity
+                                </div>
+                              </div>
+                            </div>
+                            <div
+                              tabIndex={0}
+                              role="region"
+                              aria-label="Per-venue live occupancy"
+                              className="table-wrapper"
+                            >
+                              <table
+                                style={
+                                  {
+                                    '--label-2': '"Band"',
+                                    '--label-3': '"Utilisation"',
+                                    '--label-4': '"Live / Capacity"',
+                                    '--label-5': '"Active Sessions"'
+                                  } as React.CSSProperties
+                                }
+                              >
+                                <caption>Per-Venue Live Occupancy (most-at-risk first)</caption>
+                                <thead>
+                                  <tr>
+                                    <th scope="col">Venue</th>
+                                    <th scope="col">Band</th>
+                                    <th scope="col">Utilisation</th>
+                                    <th scope="col">Live / Capacity</th>
+                                    <th scope="col">Active Sessions</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {crowdSafetyBoard.venues.map((v) => (
+                                    <tr key={v.venueId}>
+                                      <th scope="row">
+                                        {v.venueName} (<code>{v.venueCode}</code>)
+                                      </th>
+                                      <td>
+                                        <span className={densityPillClass(v.densityBand)}>
+                                          {CROWD_DENSITY_BAND_LABELS[v.densityBand]}
+                                        </span>
+                                      </td>
+                                      <td>{v.utilizationPercent}%</td>
+                                      <td>
+                                        {v.liveOccupancy} / {v.capacity}
+                                      </td>
+                                      <td>{v.activeSessionCount}</td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </>
+                        ) : (
+                          <p>
+                            No venues linked to this convention yet, or no sessions are in progress
+                            right now.
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="card">
+                        <h2>WhatsApp Self-Service Desk</h2>
+                        <p className="field-hint">
+                          Delegates text this convention&apos;s keyword to the shared WhatsApp line
+                          for room, bus, schedule and lost-item help. Senders are matched by a
+                          tenant-scoped phone blind index — no plaintext phone numbers are stored or
+                          queried.
+                        </p>
+                        {(() => {
+                          const selectedEvent = events.find((e) => e.id === selectedEventId);
+                          return selectedEvent?.whatsappKeyword ? (
+                            <p>
+                              Event keyword:{' '}
+                              <code style={{ fontSize: '1rem', fontWeight: 700 }}>
+                                {selectedEvent.whatsappKeyword}
+                              </code>{' '}
+                              <span className="field-hint">
+                                (delegates start their message with this word)
+                              </span>
+                            </p>
+                          ) : null;
+                        })()}
+                        {whatsappInboundLog.length > 0 ? (
+                          <div
+                            tabIndex={0}
+                            role="region"
+                            aria-label="Recent inbound WhatsApp interactions"
+                            className="table-wrapper"
+                          >
+                            <table
+                              style={
+                                {
+                                  '--label-2': '"Matched"',
+                                  '--label-3': '"Reply Sent"',
+                                  '--label-4': '"Credits"'
+                                } as React.CSSProperties
+                              }
+                            >
+                              <caption>Recent Inbound WhatsApp Interactions</caption>
+                              <thead>
+                                <tr>
+                                  <th scope="col">Intent</th>
+                                  <th scope="col">Matched</th>
+                                  <th scope="col">Reply Sent</th>
+                                  <th scope="col">Credits</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {whatsappInboundLog.map((m) => (
+                                  <tr key={m.id}>
+                                    <th scope="row">{m.intent}</th>
+                                    <td>
+                                      <span
+                                        className={
+                                          m.matched ? 'pill pill-operational' : 'pill pill-pending'
+                                        }
+                                      >
+                                        {m.matched ? 'Delegate matched' : 'No match'}
+                                      </span>
+                                    </td>
+                                    <td>{m.replyBody}</td>
+                                    <td>{m.whatsappCreditsUsed}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        ) : (
+                          <p>No inbound WhatsApp messages yet for this convention.</p>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -3145,6 +3383,109 @@ export function ConvocationOsApp() {
                             ?.totalRequests ?? 0}{' '}
                           (<code>AGGREGATED_ONLY_PII_REDACTED</code>)
                         </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {yearOverYearReport && yearOverYearReport.editionsInLineage > 1 && (
+                    <div className="card" style={{ marginBlockEnd: '1.25rem' }}>
+                      <h2>Year-over-Year Edition Analytics</h2>
+                      <p className="field-hint">
+                        Metrics across every edition in this convention&apos;s clone lineage (
+                        {yearOverYearReport.editionsInLineage} editions). Deltas compare the current
+                        edition to the previous one.
+                      </p>
+                      {yearOverYearReport.comparisonToPreviousEdition && (
+                        <div className="grid-3" style={{ marginBlockEnd: '1rem' }}>
+                          <div className="card">
+                            <div className="field-hint">
+                              Registered Delegates vs{' '}
+                              {yearOverYearReport.comparisonToPreviousEdition.previousEditionName}
+                            </div>
+                            <div className="kpi-value">
+                              {formatSignedPercent(
+                                yearOverYearReport.comparisonToPreviousEdition
+                                  .registeredDelegatesDeltaPercent
+                              )}
+                            </div>
+                          </div>
+                          <div className="card">
+                            <div className="field-hint">Unique Attendees Delta</div>
+                            <div className="kpi-value">
+                              {formatSignedPercent(
+                                yearOverYearReport.comparisonToPreviousEdition
+                                  .uniqueAttendeesDeltaPercent
+                              )}
+                            </div>
+                          </div>
+                          <div className="card">
+                            <div className="field-hint">Incidents / Budget Spend Delta</div>
+                            <div className="kpi-value">
+                              {formatSignedPercent(
+                                yearOverYearReport.comparisonToPreviousEdition.incidentsDeltaPercent
+                              )}{' '}
+                              /{' '}
+                              {formatSignedPercent(
+                                yearOverYearReport.comparisonToPreviousEdition
+                                  .budgetSpendDeltaPercent
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                      <div
+                        tabIndex={0}
+                        role="region"
+                        aria-label="Edition-by-edition metrics"
+                        className="table-wrapper"
+                      >
+                        <table
+                          style={
+                            {
+                              '--label-2': '"Dates"',
+                              '--label-3': '"Registered"',
+                              '--label-4': '"Unique Check-Ins"',
+                              '--label-5': '"Incidents"',
+                              '--label-6': '"Budget Spend (NGN)"'
+                            } as React.CSSProperties
+                          }
+                        >
+                          <caption>Edition-by-Edition Metrics (oldest first)</caption>
+                          <thead>
+                            <tr>
+                              <th scope="col">Edition</th>
+                              <th scope="col">Dates</th>
+                              <th scope="col">Registered</th>
+                              <th scope="col">Unique Check-Ins</th>
+                              <th scope="col">Incidents</th>
+                              <th scope="col">Budget Spend (NGN)</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {yearOverYearReport.timeline.map((ed) => (
+                              <tr key={ed.eventId}>
+                                <th scope="row">
+                                  {ed.name}{' '}
+                                  {ed.eventId === yearOverYearReport.currentEventId && (
+                                    <span className="pill pill-operational">Current</span>
+                                  )}
+                                </th>
+                                <td>
+                                  {ed.startDate} → {ed.endDate}
+                                </td>
+                                <td>{ed.metrics.totalRegisteredDelegates}</td>
+                                <td>{ed.metrics.uniqueCheckedInAttendees}</td>
+                                <td>
+                                  {ed.metrics.totalIncidents} ({ed.metrics.resolvedIncidents}{' '}
+                                  resolved)
+                                </td>
+                                <td>
+                                  {(ed.metrics.budgetSpentApprovedMinor / 100).toLocaleString()}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
                     </div>
                   )}
