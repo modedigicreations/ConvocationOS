@@ -151,6 +151,7 @@ export function ConvocationOsApp() {
       startDate: string;
       endDate: string;
       expectedAttendance: number;
+      publicRegistrationOpen: boolean;
       badgePublicKeySpki: string;
       clonedFromEventId: string | null;
       whatsappKeyword: string | null;
@@ -4736,6 +4737,80 @@ export function ConvocationOsApp() {
                         Create Convention ({venues.length} Venues Linked)
                       </button>
                     </form>
+                  </div>
+
+                  <div className="card" style={{ marginBlockEnd: '1.25rem' }}>
+                    <h2>Public Registration Control</h2>
+                    <p className="field-hint">
+                      Open or close public self-registration for each convention. When open, anyone
+                      can register at the shared link and the event is listed on the public{' '}
+                      <code>/register</code> directory. Close it to stop new public sign-ups.
+                    </p>
+                    {events.length === 0 ? (
+                      <p className="field-hint">
+                        Create a convention above to manage its public registration.
+                      </p>
+                    ) : (
+                      <ul style={{ listStyle: 'none', padding: 0, display: 'grid', gap: '0.75rem' }}>
+                        {events.map((ev) => (
+                          <li
+                            key={ev.id}
+                            className="card"
+                            style={{
+                              display: 'flex',
+                              gap: '1rem',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              flexWrap: 'wrap'
+                            }}
+                          >
+                            <div>
+                              <strong>{ev.name}</strong>{' '}
+                              <span
+                                className={
+                                  ev.publicRegistrationOpen
+                                    ? 'pill pill-operational'
+                                    : 'pill pill-pending'
+                                }
+                              >
+                                {ev.publicRegistrationOpen
+                                  ? 'REGISTRATION OPEN'
+                                  : 'REGISTRATION CLOSED'}
+                              </span>
+                              <div className="field-hint" style={{ wordBreak: 'break-all' }}>
+                                {appOrigin}/r/{session.organisation.slug}/{ev.slug}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className={ev.publicRegistrationOpen ? 'btn-danger' : 'btn-primary'}
+                              onClick={async () => {
+                                const open = !ev.publicRegistrationOpen;
+                                setErrorMessage('');
+                                try {
+                                  await apiFetch(
+                                    `/api/v1/events/${encodeURIComponent(ev.id)}/registration`,
+                                    { method: 'PATCH', body: JSON.stringify({ open }) }
+                                  );
+                                  setStatusMessage(
+                                    `Public registration ${open ? 'opened' : 'closed'} for ${ev.name}.`
+                                  );
+                                  await refreshOrganisationData();
+                                } catch (err: unknown) {
+                                  setErrorMessage(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Could not update registration'
+                                  );
+                                }
+                              }}
+                            >
+                              {ev.publicRegistrationOpen ? 'Close registration' : 'Open registration'}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </div>
 
                   <div className="grid-2" style={{ marginBlockEnd: '1.25rem' }}>
