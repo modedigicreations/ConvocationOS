@@ -65,3 +65,57 @@ only need to supply an **existing** database reachable by a superuser URL.
    first and only bootstraps if the account does not yet exist; it never prints
    the password. Sign in at `/console` with the email, password and
    organisation slug.
+
+## Deploying the API to Railway
+
+The repo ships a `railway.json` (Nixpacks build, start command, health check on
+`/api/v1/health`, restart-on-failure). The API binds `0.0.0.0` by default so
+Railway can route to it.
+
+1. **Add a PostgreSQL database** to the Railway project (New → Database →
+   PostgreSQL). Railway's Postgres role is a superuser on its own database, which
+   is what the migration bootstrap needs.
+
+2. **Set the API service variables** (Service → Variables). Reference the
+   database with Railway's variable references so host/port/password stay in
+   sync. Replace the crypto secrets with freshly generated values
+   (`openssl rand -hex 32`); the API refuses to start under `NODE_ENV=production`
+   if any dev-default secret is used.
+
+   ```bash
+   NODE_ENV=production
+   # Railway sets PORT automatically — do not hardcode it.
+   WEB_ORIGIN=https://<your-web-domain>
+
+   # Superuser URL (runs migrations + provisions the convocation_app role).
+   # Prefer the private network host to avoid egress fees and TLS fuss:
+   DATABASE_ADMIN_URL=postgresql://postgres:${{Postgres.PGPASSWORD}}@${{Postgres.RAILWAY_PRIVATE_DOMAIN}}:5432/railway
+   # Runtime NOBYPASSRLS role URL — same host/db, convocation_app role:
+   DATABASE_APP_URL=postgresql://convocation_app:<APP_PW>@${{Postgres.RAILWAY_PRIVATE_DOMAIN}}:5432/railway
+   DB_APP_ROLE_PASSWORD=<APP_PW>          # must equal the password in DATABASE_APP_URL
+
+   # If you use the PUBLIC Postgres host instead of the private domain, add:
+   # DATABASE_SSL=require
+
+   CONVOCATION_MASTER_KEK_HEX=<openssl rand -hex 32>
+   CONVOCATION_JWT_SECRET=<openssl rand -hex 32>   # ≥32 chars
+   CONVOCATION_AUDIT_HMAC_HEX=<openssl rand -hex 32>
+   ```
+
+   `<APP_PW>` is any strong password you choose; the migration creates the
+   `convocation_app` role with it on first boot, so `DB_APP_ROLE_PASSWORD` and
+   the password embedded in `DATABASE_APP_URL` must be identical.
+
+3. **Deploy.** The health check turns green once migrations finish and the
+   service answers on `/api/v1/health`.
+
+4. **Seed the super-admin** once (from your machine, against the public API
+   domain, or via `railway run`):
+
+   ```bash
+   API_BASE_URL=https://<your-api-domain> \
+     SEED_ADMIN_PASSWORD='<strong-password>' npm run seed:superadmin
+   ```
+
+> If you later add a **web** service from this same repo, override its start
+> command (the root `railway.json` / `start` script targets the API).

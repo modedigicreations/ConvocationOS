@@ -18,18 +18,42 @@ export interface PublicPortalDbContext {
   eventId: string;
 }
 
+/**
+ * Resolve the pg `ssl` option from the DATABASE_SSL environment variable.
+ *
+ * Managed Postgres (Railway's public proxy, Render, Heroku, Supabase, …) require
+ * TLS but present self-signed or intermediate certificates that Node will not
+ * verify out of the box. Set `DATABASE_SSL=require` (or `true`/`1`) to enable TLS
+ * without chain verification. Leave it unset for local/private-network Postgres.
+ * Use `DATABASE_SSL=verify` to enable TLS with full certificate verification.
+ */
+function resolveSslOption(): pg.PoolConfig['ssl'] {
+  const mode = (process.env.DATABASE_SSL ?? '').trim().toLowerCase();
+  if (mode === '' || mode === 'false' || mode === '0' || mode === 'disable') {
+    return undefined;
+  }
+  if (mode === 'verify' || mode === 'verify-full') {
+    return { rejectUnauthorized: true };
+  }
+  // require | true | 1 | no-verify → TLS without chain verification
+  return { rejectUnauthorized: false };
+}
+
 export class ConvocationDb {
   private readonly adminPool: pg.Pool;
   private readonly appPool: pg.Pool;
 
   constructor(params: { adminConnectionString: string; appConnectionString: string }) {
+    const ssl = resolveSslOption();
     this.adminPool = new Pool({
       connectionString: params.adminConnectionString,
-      max: 5
+      max: 5,
+      ssl
     });
     this.appPool = new Pool({
       connectionString: params.appConnectionString,
-      max: 20
+      max: 20,
+      ssl
     });
   }
 

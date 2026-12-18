@@ -12,6 +12,7 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "test:security": "node --test tests/security/*.test.mjs",
+    "start": "node apps/api/dist/main.js",
     "dev:api": "npm run start --workspace=@convocationos/api",
     "dev:web": "npm run dev --workspace=@convocationos/web",
     "db:up": "docker compose up -d db",
