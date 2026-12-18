@@ -8,13 +8,16 @@ import {
   DEPARTMENT_STATUSES,
   DEPARTMENT_STATUS_LABELS,
   ORG_ROLES,
+  SAFEGUARDING_STATUSES,
+  SAFEGUARDING_STATUS_LABELS,
   VENUE_CATEGORIES,
   type CrowdDensityBand,
   type CrowdSafetyBoard,
   type DepartmentCode,
   type DepartmentStatus,
   type OfflineMutation,
-  type OfflineSyncMutationReceipt
+  type OfflineSyncMutationReceipt,
+  type TransportLiveRun
 } from '@convocationos/contracts';
 import {
   clearOfflineVault,
@@ -34,6 +37,7 @@ type WorkspaceTabId =
   | 'delegates'
   | 'volunteers'
   | 'logistics'
+  | 'safeguarding'
   | 'welfare'
   | 'executive'
   | 'org';
@@ -43,6 +47,7 @@ const WORKSPACE_TABS: ReadonlyArray<{ id: WorkspaceTabId; label: string }> = [
   { id: 'delegates', label: 'Delegates & Offline QR' },
   { id: 'volunteers', label: 'Volunteers & Rosters' },
   { id: 'logistics', label: 'Accommodation & Transport' },
+  { id: 'safeguarding', label: 'Safeguarding & Fleet' },
   { id: 'welfare', label: 'Welfare & Distribution' },
   { id: 'executive', label: 'Executive & Budgets' },
   { id: 'org', label: 'Permanent Org & Venues' }
@@ -207,6 +212,50 @@ export function ConvocationOsApp() {
     }>;
   } | null>(null);
   const [crowdSafetyBoard, setCrowdSafetyBoard] = useState<CrowdSafetyBoard | null>(null);
+  // Wave 2 — safeguarding, live fleet, vendors, volunteer self-service (staff side)
+  const [childSafetyOverview, setChildSafetyOverview] = useState<{
+    minors: { totalRegistered: number; withGuardianship: number; currentlyOnSite: number };
+    sensitiveDepartmentStaffing: {
+      sensitiveDepartments: string[];
+      deployedVolunteers: number;
+      currentlyCleared: number;
+      uncleared: number;
+      byDepartment: Record<string, { total: number; cleared: number; expiredOrMissing: number }>;
+    };
+  } | null>(null);
+  const [transportLiveMap, setTransportLiveMap] = useState<{
+    generatedAtIso: string;
+    runs: TransportLiveRun[];
+  } | null>(null);
+  const [vendors, setVendors] = useState<
+    Array<{
+      id: string;
+      businessName: string;
+      contactName: string;
+      contactPhone: string;
+      category: string;
+      accreditationStatus: string;
+      commissionRateBps: number;
+      stallLabel: string | null;
+      allocatedVenueName: string | null;
+      grossTotalMinor: number;
+      commissionTotalMinor: number;
+    }>
+  >([]);
+  const [shiftSwaps, setShiftSwaps] = useState<
+    Array<{
+      id: string;
+      shiftId: string;
+      shiftTitle: string;
+      shiftDate: string;
+      status: string;
+      reason: string | null;
+      resolutionNote: string | null;
+      volunteerName: string;
+      createdAt: string;
+      resolvedAt: string | null;
+    }>
+  >([]);
   const [whatsappInboundLog, setWhatsappInboundLog] = useState<
     Array<{
       id: string;
@@ -245,6 +294,9 @@ export function ConvocationOsApp() {
       primarySkill: string;
       preferredDepartment: string;
       verificationStatus: string;
+      safeguardingStatus?: string;
+      safeguardingClearedUntil?: string | null;
+      selfServiceToken?: string | null;
       emergencyContact: { name: string; phone: string; relation: string } | null;
     }>
   >([]);
@@ -466,6 +518,7 @@ export function ConvocationOsApp() {
     delegates: null,
     volunteers: null,
     logistics: null,
+    safeguarding: null,
     welfare: null,
     executive: null,
     org: null
@@ -475,6 +528,7 @@ export function ConvocationOsApp() {
     delegates: null,
     volunteers: null,
     logistics: null,
+    safeguarding: null,
     welfare: null,
     executive: null,
     org: null
@@ -624,6 +678,31 @@ export function ConvocationOsApp() {
       setWelfareInventory(welInv);
       setOfflineManifest(manifestFresh);
       await saveOfflineManifest(manifestFresh);
+
+      // Wave-2 live-ops reads require command:view / volunteer:manage. They are
+      // non-fatal: a department-scoped user without those permissions still gets
+      // the core operational data above.
+      try {
+        const [childSafety, liveMap, vendorList, swapList] = await Promise.all([
+          apiFetch<NonNullable<typeof childSafetyOverview>>(
+            `/api/v1/events/${eventId}/child-safety/overview`
+          ),
+          apiFetch<NonNullable<typeof transportLiveMap>>(
+            `/api/v1/events/${eventId}/transport/live-map`
+          ),
+          apiFetch<typeof vendors>(`/api/v1/events/${eventId}/vendors`),
+          apiFetch<typeof shiftSwaps>(`/api/v1/events/${eventId}/shift-swaps`)
+        ]);
+        setChildSafetyOverview(childSafety);
+        setTransportLiveMap(liveMap);
+        setVendors(vendorList);
+        setShiftSwaps(swapList);
+      } catch {
+        setChildSafetyOverview(null);
+        setTransportLiveMap(null);
+        setVendors([]);
+        setShiftSwaps([]);
+      }
 
       // Executive & Budget views (only if permitted)
       if (
@@ -3014,6 +3093,691 @@ export function ConvocationOsApp() {
                       ))}
                     </ul>
                   </div>
+                </div>
+              </div>
+
+              {/* TAB 4b: SAFEGUARDING, LIVE FLEET, VENDORS & SELF-SERVICE */}
+              <div
+                ref={(el) => {
+                  tabPanelRefs.current.safeguarding = el;
+                }}
+                role="tabpanel"
+                aria-labelledby={`${uid}-tab-safeguarding`}
+              >
+                <div className="tabpanel-inner">
+                  {!selectedEventId ? (
+                    <div className="card">
+                      <h2>Select a convention project</h2>
+                      <p>Open a convention project to manage safeguarding, fleet and vendors.</p>
+                    </div>
+                  ) : (
+                    <>
+                      {/* Child-safety overview */}
+                      <div className="card">
+                        <h2>Child-Safety &amp; Guardianship Overview</h2>
+                        <p className="field-hint">
+                          Minors are checked in and out only against a guardian whose signed QR
+                          badge matches the one on file. Sensitive departments (
+                          {childSafetyOverview?.sensitiveDepartmentStaffing.sensitiveDepartments.join(
+                            ', '
+                          ) ?? 'Medical, Welfare, Security, Protocol'}
+                          ) require a current safeguarding clearance before a volunteer can be
+                          deployed.
+                        </p>
+                        {childSafetyOverview ? (
+                          <>
+                            <div className="grid-3" style={{ marginBlockEnd: '1rem' }}>
+                              <div className="card">
+                                <div className="field-hint">Registered Minors</div>
+                                <div className="kpi-value">
+                                  {childSafetyOverview.minors.totalRegistered}
+                                </div>
+                                <div className="field-hint">
+                                  {childSafetyOverview.minors.withGuardianship} with a registered
+                                  guardian
+                                </div>
+                              </div>
+                              <div className="card">
+                                <div className="field-hint">Minors On-Site Now</div>
+                                <div className="kpi-value">
+                                  {childSafetyOverview.minors.currentlyOnSite}
+                                </div>
+                                <div className="field-hint">latest movement is a check-in</div>
+                              </div>
+                              <div className="card">
+                                <div className="field-hint">Sensitive-Dept Clearance</div>
+                                <div className="kpi-value">
+                                  {childSafetyOverview.sensitiveDepartmentStaffing.currentlyCleared}/
+                                  {childSafetyOverview.sensitiveDepartmentStaffing.deployedVolunteers}
+                                </div>
+                                <div className="field-hint">
+                                  {childSafetyOverview.sensitiveDepartmentStaffing.uncleared}{' '}
+                                  uncleared or expired
+                                </div>
+                              </div>
+                            </div>
+                            {Object.keys(
+                              childSafetyOverview.sensitiveDepartmentStaffing.byDepartment
+                            ).length > 0 && (
+                              <div
+                                tabIndex={0}
+                                role="region"
+                                aria-label="Sensitive-department clearance"
+                                className="table-wrapper"
+                              >
+                                <table
+                                  style={
+                                    {
+                                      '--label-2': '"Deployed"',
+                                      '--label-3': '"Cleared"',
+                                      '--label-4': '"Expired / Missing"'
+                                    } as React.CSSProperties
+                                  }
+                                >
+                                  <caption>Safeguarding clearance by sensitive department</caption>
+                                  <thead>
+                                    <tr>
+                                      <th scope="col">Department</th>
+                                      <th scope="col">Deployed</th>
+                                      <th scope="col">Cleared</th>
+                                      <th scope="col">Expired / Missing</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {Object.entries(
+                                      childSafetyOverview.sensitiveDepartmentStaffing.byDepartment
+                                    ).map(([dep, s]) => (
+                                      <tr key={dep}>
+                                        <th scope="row">
+                                          {DEPARTMENT_LABELS[dep as DepartmentCode] ?? dep}
+                                        </th>
+                                        <td>{s.total}</td>
+                                        <td>{s.cleared}</td>
+                                        <td>
+                                          {s.expiredOrMissing > 0 ? (
+                                            <span className="pill pill-critical">
+                                              {s.expiredOrMissing}
+                                            </span>
+                                          ) : (
+                                            0
+                                          )}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <p>No safeguarding data yet, or you lack Command view permission.</p>
+                        )}
+                      </div>
+
+                      {/* Volunteer safeguarding clearance */}
+                      <form
+                        className="card"
+                        method="POST"
+                        action="#safeguarding-clear"
+                        aria-labelledby={`${uid}-sg-h`}
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          const fd = new FormData(e.currentTarget);
+                          const volunteerId = String(fd.get('volunteerId'));
+                          const status = String(fd.get('safeguardingStatus'));
+                          const clearedUntil = String(fd.get('clearedUntil') || '');
+                          try {
+                            await apiFetch(`/api/v1/volunteers/${volunteerId}/safeguarding`, {
+                              method: 'PATCH',
+                              body: JSON.stringify({
+                                safeguardingStatus: status,
+                                safeguardingReference: String(fd.get('reference') || '') || undefined,
+                                clearedUntil:
+                                  status === 'CLEARED' && clearedUntil ? clearedUntil : undefined
+                              })
+                            });
+                            setStatusMessage('Volunteer safeguarding clearance updated.');
+                            e.currentTarget.reset();
+                            await refreshOrganisationData();
+                            if (selectedEventId) await refreshEventOperationalData(selectedEventId);
+                          } catch (err: unknown) {
+                            setErrorMessage(
+                              err instanceof Error ? err.message : 'Clearance update failed'
+                            );
+                          }
+                        }}
+                      >
+                        <h2 id={`${uid}-sg-h`}>Record Volunteer Safeguarding Clearance</h2>
+                        <p className="field-hint">
+                          A <code>CLEARED</code> status requires a &ldquo;cleared until&rdquo; date;
+                          an expired clearance blocks sensitive-department deployment.
+                        </p>
+                        <div className="grid-2">
+                          <div className="field">
+                            <label htmlFor={`${uid}-sg-vol`}>Standing Volunteer *</label>
+                            <select id={`${uid}-sg-vol`} name="volunteerId" required>
+                              {volunteers.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.fullName} — {v.preferredDepartment}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="field">
+                            <label htmlFor={`${uid}-sg-st`}>Clearance Status *</label>
+                            <select id={`${uid}-sg-st`} name="safeguardingStatus" defaultValue="CLEARED">
+                              {SAFEGUARDING_STATUSES.map((s) => (
+                                <option key={s} value={s}>
+                                  {SAFEGUARDING_STATUS_LABELS[s]}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                        <div className="grid-2">
+                          <div className="field">
+                            <label htmlFor={`${uid}-sg-ref`}>Vetting Reference</label>
+                            <input
+                              id={`${uid}-sg-ref`}
+                              name="reference"
+                              type="text"
+                              placeholder="e.g. Police clearance ref"
+                            />
+                          </div>
+                          <div className="field">
+                            <label htmlFor={`${uid}-sg-until`}>Cleared Until (if cleared)</label>
+                            <input id={`${uid}-sg-until`} name="clearedUntil" type="date" />
+                          </div>
+                        </div>
+                        <button type="submit" className="btn-primary">
+                          Update Clearance
+                        </button>
+                      </form>
+
+                      {volunteers.length > 0 && (
+                        <div className="card">
+                          <h3>Volunteer Clearance &amp; Self-Service Links ({volunteers.length})</h3>
+                          <div
+                            tabIndex={0}
+                            role="region"
+                            aria-label="Volunteer safeguarding status"
+                            className="table-wrapper"
+                          >
+                            <table
+                              style={
+                                {
+                                  '--label-2': '"Department"',
+                                  '--label-3': '"Clearance"',
+                                  '--label-4': '"Cleared Until"',
+                                  '--label-5': '"Self-Service Token"'
+                                } as React.CSSProperties
+                              }
+                            >
+                              <caption>Standing volunteer safeguarding &amp; self-service</caption>
+                              <thead>
+                                <tr>
+                                  <th scope="col">Volunteer</th>
+                                  <th scope="col">Department</th>
+                                  <th scope="col">Clearance</th>
+                                  <th scope="col">Cleared Until</th>
+                                  <th scope="col">Self-Service Token</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {volunteers.map((v) => (
+                                  <tr key={v.id}>
+                                    <th scope="row">{v.fullName}</th>
+                                    <td>{v.preferredDepartment}</td>
+                                    <td>
+                                      <span className={statusPillClass(v.safeguardingStatus ?? 'PENDING')}>
+                                        {v.safeguardingStatus
+                                          ? SAFEGUARDING_STATUS_LABELS[
+                                              v.safeguardingStatus as (typeof SAFEGUARDING_STATUSES)[number]
+                                            ] ?? v.safeguardingStatus
+                                          : '—'}
+                                      </span>
+                                    </td>
+                                    <td>{v.safeguardingClearedUntil ?? '—'}</td>
+                                    <td>
+                                      {v.selfServiceToken ? <code>{v.selfServiceToken}</code> : '—'}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                          <p className="field-hint">
+                            Share a volunteer&rsquo;s self-service token link so they can view their
+                            roster, flag availability and request shift swaps without a login.
+                          </p>
+                        </div>
+                      )}
+
+                      {/* Live bus fleet map */}
+                      <div className="card">
+                        <h2>Live Bus Fleet Map &amp; Delegate ETA</h2>
+                        <p className="field-hint">
+                          Drivers push GPS fixes from a tokenised browser link (no native app);
+                          delegates get the live ETA over WhatsApp. Positions are simulated in
+                          testing — the geometry is identical for a real feed.
+                          {transportLiveMap
+                            ? ` Updated ${new Date(
+                                transportLiveMap.generatedAtIso
+                              ).toLocaleTimeString()}.`
+                            : ''}
+                        </p>
+                        {transportLiveMap && transportLiveMap.runs.length > 0 ? (
+                          <div
+                            tabIndex={0}
+                            role="region"
+                            aria-label="Live transport runs"
+                            className="table-wrapper"
+                          >
+                            <table
+                              style={
+                                {
+                                  '--label-2': '"Status"',
+                                  '--label-3': '"Last Fix"',
+                                  '--label-4': '"Distance"',
+                                  '--label-5': '"Live ETA"',
+                                  '--label-6': '"Ping Age"'
+                                } as React.CSSProperties
+                              }
+                            >
+                              <caption>Live fleet positions &amp; estimated arrival</caption>
+                              <thead>
+                                <tr>
+                                  <th scope="col">Route → Destination</th>
+                                  <th scope="col">Status</th>
+                                  <th scope="col">Last Fix</th>
+                                  <th scope="col">Distance</th>
+                                  <th scope="col">Live ETA</th>
+                                  <th scope="col">Ping Age</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {transportLiveMap.runs.map((r) => (
+                                  <tr key={r.scheduleId}>
+                                    <th scope="row">
+                                      {r.routeTitle} → {r.destinationVenueName}
+                                      <br />
+                                      <code>{r.vehiclePlateOrCode}</code>
+                                    </th>
+                                    <td>
+                                      <span className={statusPillClass(r.status)}>{r.status}</span>
+                                    </td>
+                                    <td>
+                                      {r.lastLatitude !== null && r.lastLongitude !== null
+                                        ? `${r.lastLatitude.toFixed(4)}, ${r.lastLongitude.toFixed(4)}`
+                                        : 'No fix yet'}
+                                    </td>
+                                    <td>{r.distanceKm !== null ? `${r.distanceKm} km` : '—'}</td>
+                                    <td>
+                                      {r.etaMinutes !== null ? (
+                                        <strong>~{r.etaMinutes} min</strong>
+                                      ) : (
+                                        '—'
+                                      )}
+                                    </td>
+                                    <td>
+                                      {r.pingAgeSeconds !== null ? `${r.pingAgeSeconds}s ago` : '—'}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        ) : (
+                          <p>
+                            No transport runs yet. Publish a schedule under Accommodation &amp;
+                            Transport; each run issues a driver GPS link.
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Vendor accreditation */}
+                      <form
+                        className="card"
+                        method="POST"
+                        action="#vendor-create"
+                        aria-labelledby={`${uid}-vend-h`}
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!selectedEventId) return;
+                          const fd = new FormData(e.currentTarget);
+                          try {
+                            await apiFetch(`/api/v1/events/${selectedEventId}/vendors`, {
+                              method: 'POST',
+                              body: JSON.stringify({
+                                businessName: String(fd.get('businessName')),
+                                contactName: String(fd.get('contactName')),
+                                contactPhone: String(fd.get('contactPhone')),
+                                category: String(fd.get('category')),
+                                commissionRateBps: Number(fd.get('commissionRateBps') || 0)
+                              })
+                            });
+                            setStatusMessage('Vendor registered (pending accreditation).');
+                            e.currentTarget.reset();
+                            await refreshEventOperationalData(selectedEventId);
+                          } catch (err: unknown) {
+                            setErrorMessage(
+                              err instanceof Error ? err.message : 'Vendor registration failed'
+                            );
+                          }
+                        }}
+                      >
+                        <h2 id={`${uid}-vend-h`}>Register a Marketplace Vendor</h2>
+                        <div className="grid-2">
+                          <div className="field">
+                            <label htmlFor={`${uid}-vend-bn`}>Business Name *</label>
+                            <input id={`${uid}-vend-bn`} name="businessName" type="text" required />
+                          </div>
+                          <div className="field">
+                            <label htmlFor={`${uid}-vend-cat`}>Category *</label>
+                            <select id={`${uid}-vend-cat`} name="category" defaultValue="FOOD_AND_DRINK">
+                              <option value="FOOD_AND_DRINK">Food &amp; Drink</option>
+                              <option value="BOOKS_AND_MEDIA">Books &amp; Media</option>
+                              <option value="APPAREL">Apparel</option>
+                              <option value="CRAFTS">Crafts</option>
+                              <option value="SERVICES">Services</option>
+                              <option value="OTHER">Other</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div className="grid-2">
+                          <div className="field">
+                            <label htmlFor={`${uid}-vend-cn`}>Contact Name *</label>
+                            <input id={`${uid}-vend-cn`} name="contactName" type="text" required />
+                          </div>
+                          <div className="field">
+                            <label htmlFor={`${uid}-vend-cp`}>Contact Phone *</label>
+                            <input id={`${uid}-vend-cp`} name="contactPhone" type="tel" required />
+                          </div>
+                        </div>
+                        <div className="field">
+                          <label htmlFor={`${uid}-vend-comm`}>Commission Rate (basis points)</label>
+                          <input
+                            id={`${uid}-vend-comm`}
+                            name="commissionRateBps"
+                            type="number"
+                            min={0}
+                            max={10000}
+                            defaultValue={1000}
+                          />
+                          <span className="field-hint">1000 bps = 10% of gross sales.</span>
+                        </div>
+                        <button type="submit" className="btn-primary">
+                          Register Vendor
+                        </button>
+                      </form>
+
+                      {vendors.length > 0 && (
+                        <div className="card">
+                          <h3>Accredited Vendors &amp; Stall Allocation ({vendors.length})</h3>
+                          <ul>
+                            {vendors.map((vd) => (
+                              <li key={vd.id} style={{ marginBlockEnd: '1rem' }}>
+                                <strong>{vd.businessName}</strong> ({vd.category}) —{' '}
+                                <span className={statusPillClass(vd.accreditationStatus)}>
+                                  {vd.accreditationStatus}
+                                </span>
+                                {vd.stallLabel ? ` — Stall ${vd.stallLabel}` : ''}
+                                {vd.allocatedVenueName ? ` @ ${vd.allocatedVenueName}` : ''}
+                                <div className="field-hint">
+                                  Commission {vd.commissionRateBps / 100}% — Gross ₦
+                                  {(vd.grossTotalMinor / 100).toLocaleString()} / Commission ₦
+                                  {(vd.commissionTotalMinor / 100).toLocaleString()}
+                                </div>
+                                <form
+                                  method="POST"
+                                  action="#vendor-accredit"
+                                  style={{ marginBlockStart: '0.5rem' }}
+                                  onSubmit={async (e) => {
+                                    e.preventDefault();
+                                    if (!selectedEventId) return;
+                                    const fd = new FormData(e.currentTarget);
+                                    const venueId = String(fd.get('allocatedVenueId') || '');
+                                    try {
+                                      await apiFetch(
+                                        `/api/v1/events/${selectedEventId}/vendors/${vd.id}/accreditation`,
+                                        {
+                                          method: 'PATCH',
+                                          body: JSON.stringify({
+                                            accreditationStatus: String(fd.get('accreditationStatus')),
+                                            stallLabel: String(fd.get('stallLabel') || '') || undefined,
+                                            allocatedVenueId: venueId || undefined
+                                          })
+                                        }
+                                      );
+                                      setStatusMessage(`Vendor ${vd.businessName} updated.`);
+                                      await refreshEventOperationalData(selectedEventId);
+                                    } catch (err: unknown) {
+                                      setErrorMessage(
+                                        err instanceof Error ? err.message : 'Accreditation failed'
+                                      );
+                                    }
+                                  }}
+                                >
+                                  <div className="grid-3">
+                                    <div className="field">
+                                      <label htmlFor={`${uid}-va-st-${vd.id}`}>Status</label>
+                                      <select
+                                        id={`${uid}-va-st-${vd.id}`}
+                                        name="accreditationStatus"
+                                        defaultValue="ACCREDITED"
+                                      >
+                                        <option value="ACCREDITED">Accredited</option>
+                                        <option value="PENDING">Pending</option>
+                                        <option value="SUSPENDED">Suspended</option>
+                                        <option value="REJECTED">Rejected</option>
+                                      </select>
+                                    </div>
+                                    <div className="field">
+                                      <label htmlFor={`${uid}-va-sl-${vd.id}`}>Stall Label</label>
+                                      <input
+                                        id={`${uid}-va-sl-${vd.id}`}
+                                        name="stallLabel"
+                                        type="text"
+                                        defaultValue={vd.stallLabel ?? ''}
+                                      />
+                                    </div>
+                                    <div className="field">
+                                      <label htmlFor={`${uid}-va-vn-${vd.id}`}>Allocate Venue</label>
+                                      <select id={`${uid}-va-vn-${vd.id}`} name="allocatedVenueId" defaultValue="">
+                                        <option value="">— none —</option>
+                                        {venues.map((vn) => (
+                                          <option key={vn.id} value={vn.id}>
+                                            {vn.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                  </div>
+                                  <button type="submit" className="btn-secondary">
+                                    Apply Accreditation
+                                  </button>
+                                </form>
+                                {vd.accreditationStatus === 'ACCREDITED' && (
+                                  <form
+                                    method="POST"
+                                    action="#vendor-commission"
+                                    style={{ marginBlockStart: '0.5rem' }}
+                                    onSubmit={async (e) => {
+                                      e.preventDefault();
+                                      if (!selectedEventId) return;
+                                      const fd = new FormData(e.currentTarget);
+                                      try {
+                                        await apiFetch(
+                                          `/api/v1/events/${selectedEventId}/vendors/${vd.id}/commission`,
+                                          {
+                                            method: 'POST',
+                                            body: JSON.stringify({
+                                              periodLabel: String(fd.get('periodLabel')),
+                                              grossAmountMinor: Math.round(
+                                                Number(fd.get('grossAmountNaira') || 0) * 100
+                                              )
+                                            })
+                                          }
+                                        );
+                                        setStatusMessage(`Commission recorded for ${vd.businessName}.`);
+                                        e.currentTarget.reset();
+                                        await refreshEventOperationalData(selectedEventId);
+                                      } catch (err: unknown) {
+                                        setErrorMessage(
+                                          err instanceof Error ? err.message : 'Commission failed'
+                                        );
+                                      }
+                                    }}
+                                  >
+                                    <div className="grid-2">
+                                      <div className="field">
+                                        <label htmlFor={`${uid}-vc-pl-${vd.id}`}>Period Label</label>
+                                        <input
+                                          id={`${uid}-vc-pl-${vd.id}`}
+                                          name="periodLabel"
+                                          type="text"
+                                          defaultValue="Day 1"
+                                          required
+                                        />
+                                      </div>
+                                      <div className="field">
+                                        <label htmlFor={`${uid}-vc-amt-${vd.id}`}>Gross Sales (₦)</label>
+                                        <input
+                                          id={`${uid}-vc-amt-${vd.id}`}
+                                          name="grossAmountNaira"
+                                          type="number"
+                                          min={0}
+                                          step="0.01"
+                                          required
+                                        />
+                                      </div>
+                                    </div>
+                                    <button type="submit" className="btn-secondary">
+                                      Record Commission
+                                    </button>
+                                  </form>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* Volunteer self-service: shift swaps & recognition */}
+                      <form
+                        className="card"
+                        method="POST"
+                        action="#recognition"
+                        aria-labelledby={`${uid}-rec-h`}
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          if (!selectedEventId) return;
+                          const fd = new FormData(e.currentTarget);
+                          const volunteerId = String(fd.get('volunteerId'));
+                          try {
+                            await apiFetch(
+                              `/api/v1/events/${selectedEventId}/volunteers/${volunteerId}/recognition`,
+                              {
+                                method: 'POST',
+                                body: JSON.stringify({
+                                  points: Number(fd.get('points') || 0),
+                                  reason: String(fd.get('reason') || '') || undefined
+                                })
+                              }
+                            );
+                            setStatusMessage('Recognition points awarded.');
+                            e.currentTarget.reset();
+                            await refreshEventOperationalData(selectedEventId);
+                          } catch (err: unknown) {
+                            setErrorMessage(
+                              err instanceof Error ? err.message : 'Award failed'
+                            );
+                          }
+                        }}
+                      >
+                        <h2 id={`${uid}-rec-h`}>Award Volunteer Recognition Points</h2>
+                        <div className="grid-2">
+                          <div className="field">
+                            <label htmlFor={`${uid}-rec-vol`}>Deployed Volunteer *</label>
+                            <select id={`${uid}-rec-vol`} name="volunteerId" required>
+                              {deployments.map((d) => (
+                                <option key={d.deploymentId} value={d.volunteerId}>
+                                  {d.fullName} — {d.departmentCode} / {d.teamName}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="field">
+                            <label htmlFor={`${uid}-rec-pts`}>Points *</label>
+                            <input
+                              id={`${uid}-rec-pts`}
+                              name="points"
+                              type="number"
+                              min={1}
+                              max={1000}
+                              defaultValue={10}
+                              required
+                            />
+                          </div>
+                        </div>
+                        <div className="field">
+                          <label htmlFor={`${uid}-rec-why`}>Reason</label>
+                          <input id={`${uid}-rec-why`} name="reason" type="text" />
+                        </div>
+                        <button type="submit" className="btn-primary">
+                          Award Points
+                        </button>
+                      </form>
+
+                      <div className="card">
+                        <h3>Volunteer Shift-Swap Requests ({shiftSwaps.length})</h3>
+                        {shiftSwaps.length === 0 ? (
+                          <p>No shift-swap requests. Volunteers raise these from self-service.</p>
+                        ) : (
+                          <ul>
+                            {shiftSwaps.map((sw) => (
+                              <li key={sw.id} style={{ marginBlockEnd: '0.75rem' }}>
+                                <strong>{sw.volunteerName}</strong> — {sw.shiftTitle} ({sw.shiftDate}){' '}
+                                <span className={statusPillClass(sw.status)}>{sw.status}</span>
+                                {sw.reason ? <div className="field-hint">“{sw.reason}”</div> : null}
+                                {sw.status === 'OPEN' && (
+                                  <div style={{ display: 'flex', gap: '0.5rem', marginBlockStart: '0.5rem' }}>
+                                    {(['APPROVED', 'DECLINED'] as const).map((res) => (
+                                      <button
+                                        key={res}
+                                        type="button"
+                                        className={res === 'APPROVED' ? 'btn-primary' : 'btn-secondary'}
+                                        onClick={async () => {
+                                          if (!selectedEventId) return;
+                                          try {
+                                            await apiFetch(
+                                              `/api/v1/events/${selectedEventId}/shift-swaps/${sw.id}`,
+                                              {
+                                                method: 'PATCH',
+                                                body: JSON.stringify({ resolution: res })
+                                              }
+                                            );
+                                            setStatusMessage(`Shift-swap ${res.toLowerCase()}.`);
+                                            await refreshEventOperationalData(selectedEventId);
+                                          } catch (err: unknown) {
+                                            setErrorMessage(
+                                              err instanceof Error ? err.message : 'Resolve failed'
+                                            );
+                                          }
+                                        }}
+                                      >
+                                        {res === 'APPROVED' ? 'Approve' : 'Decline'}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
 
