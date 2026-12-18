@@ -676,6 +676,152 @@ export async function runMigrations(
         ON whatsapp_inbound_messages (tenant_id, event_id, created_at DESC);
     `);
 
+    // ========================================================================
+    // Wave 2 feature schema: child-safety, live bus GPS, vendors, multi-language,
+    // volunteer self-service. Column additions are idempotent (IF NOT EXISTS).
+    // ========================================================================
+    await adminClient.query(`
+      -- Multi-language delegate comms: stored WhatsApp/portal language preference.
+      ALTER TABLE delegates ADD COLUMN IF NOT EXISTS preferred_language text NOT NULL DEFAULT 'EN';
+      -- Child-safety: minor flag (a guarded delegate).
+      ALTER TABLE delegates ADD COLUMN IF NOT EXISTS is_minor boolean NOT NULL DEFAULT false;
+
+      -- Venue geolocation powers live bus-ETA estimates to a destination.
+      ALTER TABLE venues ADD COLUMN IF NOT EXISTS latitude double precision;
+      ALTER TABLE venues ADD COLUMN IF NOT EXISTS longitude double precision;
+
+      -- Volunteer safeguarding clearance (child-safety) + self-service access token.
+      ALTER TABLE standing_volunteers ADD COLUMN IF NOT EXISTS safeguarding_status text NOT NULL DEFAULT 'NOT_SUBMITTED';
+      ALTER TABLE standing_volunteers ADD COLUMN IF NOT EXISTS safeguarding_reference text;
+      ALTER TABLE standing_volunteers ADD COLUMN IF NOT EXISTS safeguarding_cleared_until date;
+      ALTER TABLE standing_volunteers ADD COLUMN IF NOT EXISTS safeguarding_updated_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL;
+      ALTER TABLE standing_volunteers ADD COLUMN IF NOT EXISTS safeguarding_updated_at timestamptz;
+      ALTER TABLE standing_volunteers ADD COLUMN IF NOT EXISTS self_service_token text;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_standing_volunteers_self_token
+        ON standing_volunteers (self_service_token) WHERE self_service_token IS NOT NULL;
+
+      -- Volunteer recognition points accrue on a deployment.
+      ALTER TABLE volunteer_deployments ADD COLUMN IF NOT EXISTS recognition_points integer NOT NULL DEFAULT 0 CHECK (recognition_points >= 0);
+
+      -- Live bus GPS: per-run driver token + latest ping snapshot for the map.
+      ALTER TABLE transport_schedules ADD COLUMN IF NOT EXISTS driver_ping_token text;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_transport_schedules_driver_token
+        ON transport_schedules (driver_ping_token) WHERE driver_ping_token IS NOT NULL;
+      ALTER TABLE transport_schedules ADD COLUMN IF NOT EXISTS last_latitude double precision;
+      ALTER TABLE transport_schedules ADD COLUMN IF NOT EXISTS last_longitude double precision;
+      ALTER TABLE transport_schedules ADD COLUMN IF NOT EXISTS last_speed_kph double precision;
+      ALTER TABLE transport_schedules ADD COLUMN IF NOT EXISTS last_ping_at timestamptz;
+
+      -- Child-safety: guardianship links + guarded minor movement log.
+      CREATE TABLE IF NOT EXISTS minor_guardianships (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        minor_delegate_id uuid NOT NULL REFERENCES delegates(id) ON DELETE CASCADE,
+        guardian_delegate_id uuid NOT NULL REFERENCES delegates(id) ON DELETE CASCADE,
+        guardian_badge_id uuid NOT NULL REFERENCES badges(id) ON DELETE CASCADE,
+        relationship text NOT NULL,
+        created_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (event_id, minor_delegate_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS minor_presence_events (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        minor_delegate_id uuid NOT NULL REFERENCES delegates(id) ON DELETE CASCADE,
+        guardian_delegate_id uuid NOT NULL REFERENCES delegates(id) ON DELETE CASCADE,
+        guardian_badge_id uuid NOT NULL REFERENCES badges(id) ON DELETE RESTRICT,
+        venue_id uuid NOT NULL REFERENCES venues(id) ON DELETE RESTRICT,
+        direction text NOT NULL,
+        note text,
+        recorded_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        recorded_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_minor_presence_event
+        ON minor_presence_events (tenant_id, event_id, minor_delegate_id, recorded_at DESC);
+
+      -- Vendor / stall accreditation & allocation.
+      CREATE TABLE IF NOT EXISTS event_vendors (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        business_name text NOT NULL,
+        contact_name text NOT NULL,
+        contact_phone text NOT NULL,
+        category text NOT NULL DEFAULT 'OTHER',
+        accreditation_status text NOT NULL DEFAULT 'PENDING',
+        commission_rate_bps integer NOT NULL DEFAULT 0 CHECK (commission_rate_bps >= 0 AND commission_rate_bps <= 10000),
+        stall_label text,
+        allocated_venue_id uuid REFERENCES venues(id) ON DELETE SET NULL,
+        allocated_at timestamptz,
+        created_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        UNIQUE (event_id, business_name)
+      );
+
+      CREATE TABLE IF NOT EXISTS vendor_commission_records (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        vendor_id uuid NOT NULL REFERENCES event_vendors(id) ON DELETE CASCADE,
+        period_label text NOT NULL,
+        gross_amount_minor bigint NOT NULL CHECK (gross_amount_minor >= 0),
+        commission_amount_minor bigint NOT NULL CHECK (commission_amount_minor >= 0),
+        note text,
+        recorded_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_vendor_commission_vendor
+        ON vendor_commission_records (tenant_id, vendor_id, created_at DESC);
+
+      -- Live bus GPS ping history (append-only in practice; latest snapshot also
+      -- denormalised onto transport_schedules for fast map reads).
+      CREATE TABLE IF NOT EXISTS transport_location_pings (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        schedule_id uuid NOT NULL REFERENCES transport_schedules(id) ON DELETE CASCADE,
+        latitude double precision NOT NULL,
+        longitude double precision NOT NULL,
+        speed_kph double precision,
+        recorded_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_transport_pings_schedule
+        ON transport_location_pings (tenant_id, schedule_id, recorded_at DESC);
+
+      -- Volunteer self-service: availability windows + shift swap requests.
+      CREATE TABLE IF NOT EXISTS volunteer_availability (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        volunteer_id uuid NOT NULL REFERENCES standing_volunteers(id) ON DELETE CASCADE,
+        unavailable_from timestamptz NOT NULL,
+        unavailable_to timestamptz NOT NULL,
+        note text,
+        created_at timestamptz NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_volunteer_availability_event
+        ON volunteer_availability (tenant_id, event_id, volunteer_id);
+
+      CREATE TABLE IF NOT EXISTS shift_swap_requests (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id uuid NOT NULL REFERENCES organisations(id) ON DELETE CASCADE,
+        event_id uuid NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+        shift_id uuid NOT NULL REFERENCES duty_shifts(id) ON DELETE CASCADE,
+        requesting_deployment_id uuid NOT NULL REFERENCES volunteer_deployments(id) ON DELETE CASCADE,
+        status text NOT NULL DEFAULT 'OPEN',
+        reason text,
+        resolution_note text,
+        resolved_by_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
+        created_at timestamptz NOT NULL DEFAULT now(),
+        resolved_at timestamptz
+      );
+      CREATE INDEX IF NOT EXISTS idx_shift_swap_event
+        ON shift_swap_requests (tenant_id, event_id, status);
+    `);
+
     // Canonical audit metadata column: stores the EXACT HMAC-signed canonical JSON
     // string, so chain verification never depends on a jsonb round-trip (which can
     // renormalise numbers/keys and silently break the integrity check).
@@ -918,6 +1064,7 @@ export async function runMigrations(
         v_tenant uuid;
         v_delegate_id uuid;
         v_full_name text;
+        v_lang text;
         v_acc jsonb;
         v_bus jsonb;
       BEGIN
@@ -925,7 +1072,8 @@ export async function runMigrations(
         SELECT tenant_id INTO v_tenant FROM events WHERE id = p_event_id;
         IF v_tenant IS NULL THEN RETURN NULL; END IF;
 
-        SELECT id, full_name INTO v_delegate_id, v_full_name
+        SELECT id, full_name, COALESCE(preferred_language, 'EN')
+        INTO v_delegate_id, v_full_name, v_lang
         FROM delegates
         WHERE tenant_id = v_tenant AND event_id = p_event_id
           AND phone_blind_index = p_blind_index
@@ -943,10 +1091,19 @@ export async function runMigrations(
           AND ar.delegate_id = v_delegate_id AND ar.allocated_room_id IS NOT NULL
         LIMIT 1;
 
+        -- nextBus carries the latest live GPS snapshot + destination coords so the
+        -- caller can compute a live ETA (null-safe when no ping/coords exist yet).
         SELECT jsonb_build_object(
                  'routeTitle', ts.route_title,
                  'departureAtIso', to_char(ts.departure_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
-                 'destinationVenue', v.name)
+                 'destinationVenue', v.name,
+                 'destinationLatitude', v.latitude,
+                 'destinationLongitude', v.longitude,
+                 'lastLatitude', ts.last_latitude,
+                 'lastLongitude', ts.last_longitude,
+                 'lastSpeedKph', ts.last_speed_kph,
+                 'lastPingAtIso', CASE WHEN ts.last_ping_at IS NULL THEN NULL
+                   ELSE to_char(ts.last_ping_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') END)
         INTO v_bus
         FROM transport_manifest_passengers tmp
         JOIN transport_schedules ts ON ts.id = tmp.schedule_id
@@ -959,6 +1116,7 @@ export async function runMigrations(
         RETURN jsonb_build_object(
           'delegateId', v_delegate_id,
           'fullName', v_full_name,
+          'preferredLanguage', v_lang,
           'accommodation', v_acc,
           'nextBus', v_bus
         );
@@ -1059,6 +1217,174 @@ export async function runMigrations(
       $$;
     `);
 
+    // Wave 2 SECURITY DEFINER helpers for UNAUTHENTICATED token-scoped access
+    // (driver GPS pings, volunteer self-service). Owner = superuser so they
+    // bypass RLS; each enforces scoping via its opaque token + explicit params
+    // and never trusts ambient session context — mirrors the WhatsApp helpers.
+    await adminClient.query(`
+      CREATE OR REPLACE FUNCTION record_transport_ping(
+        p_token text, p_lat double precision, p_lng double precision, p_speed double precision
+      ) RETURNS jsonb
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+      DECLARE
+        v_sched record;
+      BEGIN
+        IF p_token IS NULL OR length(p_token) < 16 THEN
+          RETURN jsonb_build_object('accepted', false);
+        END IF;
+        SELECT ts.id, ts.tenant_id, ts.event_id, ts.route_title, dv.name AS dest_name
+        INTO v_sched
+        FROM transport_schedules ts
+        JOIN venues dv ON dv.id = ts.destination_venue_id
+        WHERE ts.driver_ping_token = p_token
+        LIMIT 1;
+        IF v_sched.id IS NULL THEN
+          RETURN jsonb_build_object('accepted', false);
+        END IF;
+
+        INSERT INTO transport_location_pings (
+          tenant_id, event_id, schedule_id, latitude, longitude, speed_kph
+        ) VALUES (v_sched.tenant_id, v_sched.event_id, v_sched.id, p_lat, p_lng, p_speed);
+
+        UPDATE transport_schedules
+          SET last_latitude = p_lat, last_longitude = p_lng,
+              last_speed_kph = p_speed, last_ping_at = now()
+          WHERE id = v_sched.id;
+
+        RETURN jsonb_build_object(
+          'accepted', true,
+          'routeTitle', v_sched.route_title,
+          'destinationVenue', v_sched.dest_name
+        );
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION volunteer_self_dashboard(p_token text)
+      RETURNS jsonb
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+      DECLARE
+        v_vol record;
+        v_deployments jsonb;
+        v_points integer;
+      BEGIN
+        IF p_token IS NULL OR length(p_token) < 16 THEN RETURN NULL; END IF;
+        SELECT id, tenant_id, full_name, verification_status, safeguarding_status
+        INTO v_vol FROM standing_volunteers WHERE self_service_token = p_token LIMIT 1;
+        IF v_vol.id IS NULL THEN RETURN NULL; END IF;
+
+        SELECT COALESCE(SUM(recognition_points), 0) INTO v_points
+        FROM volunteer_deployments WHERE tenant_id = v_vol.tenant_id AND volunteer_id = v_vol.id;
+
+        SELECT COALESCE(jsonb_agg(dep ORDER BY dep->>'eventName'), '[]'::jsonb) INTO v_deployments
+        FROM (
+          SELECT jsonb_build_object(
+            'deploymentId', d.id,
+            'eventId', d.event_id,
+            'eventName', e.name,
+            'departmentCode', d.department_code,
+            'teamName', d.team_name,
+            'roleTitle', d.role_title,
+            'isTeamLeader', d.is_team_leader,
+            'recognitionPoints', d.recognition_points,
+            'shifts', (
+              SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                'shiftId', s.id,
+                'shiftTitle', s.shift_title,
+                'shiftDate', s.shift_date::text,
+                'startsAtIso', to_char(s.starts_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                'attendanceStatus', dsa.attendance_status) ORDER BY s.starts_at), '[]'::jsonb)
+              FROM duty_shift_assignments dsa
+              JOIN duty_shifts s ON s.id = dsa.shift_id
+              WHERE dsa.deployment_id = d.id
+            )
+          ) AS dep
+          FROM volunteer_deployments d
+          JOIN events e ON e.id = d.event_id
+          WHERE d.tenant_id = v_vol.tenant_id AND d.volunteer_id = v_vol.id
+        ) sub;
+
+        RETURN jsonb_build_object(
+          'volunteerId', v_vol.id,
+          'fullName', v_vol.full_name,
+          'verificationStatus', v_vol.verification_status,
+          'safeguardingStatus', v_vol.safeguarding_status,
+          'totalRecognitionPoints', v_points,
+          'deployments', v_deployments
+        );
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION volunteer_self_record_availability(
+        p_token text, p_event_id uuid, p_from timestamptz, p_to timestamptz, p_note text
+      ) RETURNS jsonb
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+      DECLARE
+        v_vol record;
+        v_id uuid;
+      BEGIN
+        IF p_token IS NULL OR length(p_token) < 16 THEN
+          RETURN jsonb_build_object('recorded', false);
+        END IF;
+        SELECT id, tenant_id INTO v_vol FROM standing_volunteers WHERE self_service_token = p_token LIMIT 1;
+        IF v_vol.id IS NULL THEN RETURN jsonb_build_object('recorded', false); END IF;
+        IF NOT EXISTS (
+          SELECT 1 FROM volunteer_deployments d
+          WHERE d.tenant_id = v_vol.tenant_id AND d.volunteer_id = v_vol.id AND d.event_id = p_event_id
+        ) THEN
+          RETURN jsonb_build_object('recorded', false, 'reason', 'NOT_DEPLOYED');
+        END IF;
+        IF p_to <= p_from THEN
+          RETURN jsonb_build_object('recorded', false, 'reason', 'BAD_WINDOW');
+        END IF;
+        INSERT INTO volunteer_availability (
+          tenant_id, event_id, volunteer_id, unavailable_from, unavailable_to, note
+        ) VALUES (v_vol.tenant_id, p_event_id, v_vol.id, p_from, p_to, p_note)
+        RETURNING id INTO v_id;
+        RETURN jsonb_build_object('recorded', true, 'availabilityId', v_id);
+      END;
+      $$;
+
+      CREATE OR REPLACE FUNCTION volunteer_self_request_swap(
+        p_token text, p_shift_id uuid, p_reason text
+      ) RETURNS jsonb
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+      DECLARE
+        v_vol record;
+        v_dep uuid;
+        v_event uuid;
+        v_req uuid;
+      BEGIN
+        IF p_token IS NULL OR length(p_token) < 16 THEN
+          RETURN jsonb_build_object('created', false);
+        END IF;
+        SELECT id, tenant_id INTO v_vol FROM standing_volunteers WHERE self_service_token = p_token LIMIT 1;
+        IF v_vol.id IS NULL THEN RETURN jsonb_build_object('created', false); END IF;
+        SELECT d.id, s.event_id INTO v_dep, v_event
+        FROM duty_shift_assignments dsa
+        JOIN volunteer_deployments d ON d.id = dsa.deployment_id
+        JOIN duty_shifts s ON s.id = dsa.shift_id
+        WHERE dsa.shift_id = p_shift_id
+          AND d.volunteer_id = v_vol.id
+          AND d.tenant_id = v_vol.tenant_id
+        LIMIT 1;
+        IF v_dep IS NULL THEN
+          RETURN jsonb_build_object('created', false, 'reason', 'NOT_ASSIGNED');
+        END IF;
+        IF EXISTS (
+          SELECT 1 FROM shift_swap_requests
+          WHERE shift_id = p_shift_id AND requesting_deployment_id = v_dep AND status = 'OPEN'
+        ) THEN
+          RETURN jsonb_build_object('created', false, 'reason', 'ALREADY_OPEN');
+        END IF;
+        INSERT INTO shift_swap_requests (
+          tenant_id, event_id, shift_id, requesting_deployment_id, status, reason
+        ) VALUES (v_vol.tenant_id, v_event, p_shift_id, v_dep, 'OPEN', p_reason)
+        RETURNING id INTO v_req;
+        RETURN jsonb_build_object('created', true, 'requestId', v_req);
+      END;
+      $$;
+    `);
+
     // Enable and FORCE Row Level Security across ALL tables
     const allTables = [
       'organisations',
@@ -1100,7 +1426,14 @@ export async function runMigrations(
       'expenditure_records',
       'offline_sync_receipts',
       'audit_events',
-      'whatsapp_inbound_messages'
+      'whatsapp_inbound_messages',
+      'minor_guardianships',
+      'minor_presence_events',
+      'event_vendors',
+      'vendor_commission_records',
+      'transport_location_pings',
+      'volunteer_availability',
+      'shift_swap_requests'
     ];
 
     for (const tbl of allTables) {
@@ -1168,7 +1501,14 @@ export async function runMigrations(
       'welfare_distributions',
       'budget_lines',
       'expenditure_records',
-      'offline_sync_receipts'
+      'offline_sync_receipts',
+      'minor_guardianships',
+      'minor_presence_events',
+      'event_vendors',
+      'vendor_commission_records',
+      'transport_location_pings',
+      'volunteer_availability',
+      'shift_swap_requests'
     ];
 
     for (const tbl of standardWorkspaceTables) {

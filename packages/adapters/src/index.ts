@@ -1,5 +1,5 @@
 import { sha256Hex } from '@convocationos/crypto';
-import type { BadgeCategory, WhatsAppIntent } from '@convocationos/contracts';
+import type { BadgeCategory, DelegateLanguage, WhatsAppIntent } from '@convocationos/contracts';
 
 function escapeXml(raw: string): string {
   return raw
@@ -179,6 +179,37 @@ export function normalizeNigerianMsisdn(raw: string): string {
   return `+${digits}`;
 }
 
+// ============================================================================
+// Geo / ETA helpers for live bus tracking
+// ============================================================================
+
+/** Great-circle distance between two lat/lng points, in kilometres. */
+export function haversineKm(aLat: number, aLng: number, bLat: number, bLng: number): number {
+  const R = 6371;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(bLat - aLat);
+  const dLng = toRad(bLng - aLng);
+  const lat1 = toRad(aLat);
+  const lat2 = toRad(bLat);
+  const h =
+    Math.sin(dLat / 2) ** 2 + Math.sin(dLng / 2) ** 2 * Math.cos(lat1) * Math.cos(lat2);
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/**
+ * Estimate minutes-to-arrival from remaining distance and current speed.
+ * Returns null when the vehicle is effectively stationary (speed too low to
+ * produce a meaningful estimate) or inputs are missing.
+ */
+export function estimateEtaMinutes(
+  distanceKm: number | null | undefined,
+  speedKph: number | null | undefined
+): number | null {
+  if (distanceKm === null || distanceKm === undefined) return null;
+  if (speedKph === null || speedKph === undefined || speedKph < 3) return null;
+  return Math.max(1, Math.round((distanceKm / speedKph) * 60));
+}
+
 export interface WhatsAppOutboundMessage {
   toPhone: string;
   body: string;
@@ -274,62 +305,149 @@ export function parseWhatsAppCommand(text: string): ParsedWhatsAppCommand {
 export interface WhatsAppReplyContext {
   eventName: string;
   keyword: string;
+  /** Delegate's stored language preference. Unset/unsupported falls back to English. */
+  language?: DelegateLanguage | null;
   delegateFirstName?: string | null;
   accommodation?: { roomLabel: string; venueName: string; status: string } | null;
-  nextBus?: { routeTitle: string; departureAtIso: string; destinationVenue: string } | null;
+  nextBus?: {
+    routeTitle: string;
+    departureAtIso: string;
+    destinationVenue: string;
+    /** Live minutes-to-arrival from the latest driver GPS ping, when available. */
+    liveEtaMinutes?: number | null;
+  } | null;
   upcomingSessions?: Array<{ title: string; venueName: string; startsAtIso: string }>;
   lostItemReference?: string | null;
 }
 
-function helpMenu(ctx: WhatsAppReplyContext): string {
+interface ReplyPhrasePack {
+  helpIntro: (eventName: string) => string;
+  helpRoom: string;
+  helpBus: string;
+  helpSchedule: string;
+  helpLost: string;
+  noMatch: (eventName: string, keyword: string) => string;
+  hi: (name: string) => string;
+  room: (roomLabel: string, venueName: string, status: string) => string;
+  roomNone: string;
+  busDeparts: (routeTitle: string, destination: string, departIso: string) => string;
+  busEta: (minutes: number) => string;
+  busNone: string;
+  scheduleIntro: string;
+  scheduleNone: string;
+  lostLogged: string;
+  lostPrompt: (keyword: string) => string;
+}
+
+/**
+ * Languages with fully-translated self-service reply templates. A delegate's
+ * stored preference may be ANY DelegateLanguage; unsupported ones fall back to
+ * English here until vetted translations are added. The dispatch is keyed by
+ * language, so adding a pack is a localized, low-risk change.
+ */
+type SupportedReplyLanguage = 'EN' | 'PCM';
+
+function resolveReplyLanguage(lang: DelegateLanguage | null | undefined): SupportedReplyLanguage {
+  return lang === 'PCM' ? 'PCM' : 'EN';
+}
+
+const REPLY_PACKS: Record<SupportedReplyLanguage, ReplyPhrasePack> = {
+  EN: {
+    helpIntro: (e) => `Welcome to ${e}. Reply with:`,
+    helpRoom: 'your accommodation',
+    helpBus: 'your next shuttle',
+    helpSchedule: 'upcoming sessions',
+    helpLost: 'report a lost item',
+    noMatch: (e, k) =>
+      `We could not match your number to a registered delegate for ${e}.\nPlease register first, then try again, or reply "${k} HELP".`,
+    hi: (n) => `Hi ${n}. `,
+    room: (r, v, s) => `Your accommodation: Room ${r} at ${v} (${s}).`,
+    roomNone: 'You have no accommodation allocated yet. Please check with the Accommodation desk.',
+    busDeparts: (r, d, iso) => `Next shuttle: "${r}" to ${d}, departing ${iso}.`,
+    busEta: (m) => ` Live ETA ~${m} min.`,
+    busNone: 'You are not on an upcoming transport manifest. Please check with the Transport desk.',
+    scheduleIntro: 'Upcoming sessions:',
+    scheduleNone: 'No upcoming sessions are scheduled right now.',
+    lostLogged: 'Your lost-item report has been logged. Lost & Found will reach out if it is matched.',
+    lostPrompt: (k) => `Please describe the lost item, e.g. "${k} LOST black backpack".`
+  },
+  PCM: {
+    helpIntro: (e) => `You welcome to ${e}. Reply with:`,
+    helpRoom: 'where you go sleep',
+    helpBus: 'your next bus',
+    helpSchedule: 'program wey dey come',
+    helpLost: 'report something wey lost',
+    noMatch: (e, k) =>
+      `We no fit match your number to any delegate wey register for ${e}.\nAbeg register first, then try again, or reply "${k} HELP".`,
+    hi: (n) => `Hello ${n}. `,
+    room: (r, v, s) => `Your room na Room ${r} for ${v} (${s}).`,
+    roomNone: 'Dem never give you room yet. Abeg check the Accommodation desk.',
+    busDeparts: (r, d, iso) => `Your next bus: "${r}" to ${d}, e go leave ${iso}.`,
+    busEta: (m) => ` E go reach in about ${m} min.`,
+    busNone: 'You no dey any bus manifest wey dey come. Abeg check the Transport desk.',
+    scheduleIntro: 'Program wey dey come:',
+    scheduleNone: 'No program dey for now.',
+    lostLogged: 'We don log your lost item. Lost & Found go reach you if dem find am.',
+    lostPrompt: (k) => `Abeg talk wetin you lost, like "${k} LOST black bag".`
+  }
+};
+
+function helpMenu(ctx: WhatsAppReplyContext, pack: ReplyPhrasePack): string {
   return [
-    `Welcome to ${ctx.eventName}. Reply with:`,
-    `• ${ctx.keyword} ROOM — your accommodation`,
-    `• ${ctx.keyword} BUS — your next shuttle`,
-    `• ${ctx.keyword} SCHEDULE — upcoming sessions`,
-    `• ${ctx.keyword} LOST <item> — report a lost item`
+    pack.helpIntro(ctx.eventName),
+    `• ${ctx.keyword} ROOM — ${pack.helpRoom}`,
+    `• ${ctx.keyword} BUS — ${pack.helpBus}`,
+    `• ${ctx.keyword} SCHEDULE — ${pack.helpSchedule}`,
+    `• ${ctx.keyword} LOST <item> — ${pack.helpLost}`
   ].join('\n');
 }
 
-/** Compose the delegate-facing reply body for a routed intent. Pure. */
+/** Compose the delegate-facing reply body for a routed intent, in their language. Pure. */
 export function composeWhatsAppReply(
   intent: WhatsAppIntent,
   matched: boolean,
   ctx: WhatsAppReplyContext
 ): string {
+  const pack = REPLY_PACKS[resolveReplyLanguage(ctx.language)];
   if (!matched && intent !== 'HELP') {
-    return [
-      `We could not match your number to a registered delegate for ${ctx.eventName}.`,
-      `Please register first, then try again, or reply "${ctx.keyword} HELP".`
-    ].join('\n');
+    return pack.noMatch(ctx.eventName, ctx.keyword);
   }
-  const hi = ctx.delegateFirstName ? `Hi ${ctx.delegateFirstName}. ` : '';
+  const hi = ctx.delegateFirstName ? pack.hi(ctx.delegateFirstName) : '';
   switch (intent) {
     case 'HELP':
-      return helpMenu(ctx);
+      return helpMenu(ctx, pack);
     case 'ROOM':
       return ctx.accommodation
-        ? `${hi}Your accommodation: Room ${ctx.accommodation.roomLabel} at ${ctx.accommodation.venueName} (${ctx.accommodation.status}).`
-        : `${hi}You have no accommodation allocated yet. Please check with the Accommodation desk.`;
-    case 'BUS':
-      return ctx.nextBus
-        ? `${hi}Next shuttle: "${ctx.nextBus.routeTitle}" to ${ctx.nextBus.destinationVenue}, departing ${ctx.nextBus.departureAtIso}.`
-        : `${hi}You are not on an upcoming transport manifest. Please check with the Transport desk.`;
+        ? `${hi}${pack.room(ctx.accommodation.roomLabel, ctx.accommodation.venueName, ctx.accommodation.status)}`
+        : `${hi}${pack.roomNone}`;
+    case 'BUS': {
+      if (!ctx.nextBus) return `${hi}${pack.busNone}`;
+      const base = pack.busDeparts(
+        ctx.nextBus.routeTitle,
+        ctx.nextBus.destinationVenue,
+        ctx.nextBus.departureAtIso
+      );
+      const eta =
+        ctx.nextBus.liveEtaMinutes !== null && ctx.nextBus.liveEtaMinutes !== undefined
+          ? pack.busEta(ctx.nextBus.liveEtaMinutes)
+          : '';
+      return `${hi}${base}${eta}`;
+    }
     case 'SCHEDULE': {
       const sessions = ctx.upcomingSessions ?? [];
       if (sessions.length === 0) {
-        return `${hi}No upcoming sessions are scheduled right now.`;
+        return `${hi}${pack.scheduleNone}`;
       }
-      return [`${hi}Upcoming sessions:`]
+      return [`${hi}${pack.scheduleIntro}`]
         .concat(sessions.map((s) => `• ${s.title} — ${s.venueName} @ ${s.startsAtIso}`))
         .join('\n');
     }
     case 'LOST':
       return ctx.lostItemReference
-        ? `${hi}Your lost-item report has been logged. Lost & Found will reach out if it is matched.`
-        : `${hi}Please describe the lost item, e.g. "${ctx.keyword} LOST black backpack".`;
+        ? `${hi}${pack.lostLogged}`
+        : `${hi}${pack.lostPrompt(ctx.keyword)}`;
     case 'UNKNOWN':
     default:
-      return helpMenu(ctx);
+      return helpMenu(ctx, pack);
   }
 }

@@ -5,6 +5,10 @@ import { OrganisationModule } from './organisation/organisation.module.js';
 import { OperationsModule } from './operations/operations.module.js';
 import { GovernanceModule } from './governance/governance.module.js';
 import { WhatsAppModule } from './whatsapp/whatsapp.module.js';
+import { SafeguardingModule } from './safeguarding/safeguarding.module.js';
+import { FleetModule } from './fleet/fleet.module.js';
+import { VendorsModule } from './vendors/vendors.module.js';
+import { WorkforceSelfModule } from './workforce-self/workforce-self.module.js';
 
 @Controller('api/v1/health')
 export class HealthController {
@@ -25,7 +29,11 @@ export class HealthController {
     OrganisationModule,
     OperationsModule,
     GovernanceModule,
-    WhatsAppModule
+    WhatsAppModule,
+    SafeguardingModule,
+    FleetModule,
+    VendorsModule,
+    WorkforceSelfModule
   ],
   controllers: [HealthController]
 })

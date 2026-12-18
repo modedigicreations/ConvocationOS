@@ -227,8 +227,9 @@ export class OrganisationController {
         throw new ConflictException(`Venue code ${input.code} already exists`);
       }
       await client.query(
-        `INSERT INTO venues (id, tenant_id, name, code, category, campus_name, capacity, accessibility_notes)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        `INSERT INTO venues (id, tenant_id, name, code, category, campus_name, capacity,
+                             accessibility_notes, latitude, longitude)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
           venueId,
           p.tenantId,
@@ -237,7 +238,9 @@ export class OrganisationController {
           input.category,
           input.campusName,
           input.capacity,
-          input.accessibilityNotes ?? null
+          input.accessibilityNotes ?? null,
+          input.latitude ?? null,
+          input.longitude ?? null
         ]
       );
       await this.audit.append(client, {
@@ -264,8 +267,11 @@ export class OrganisationController {
         campus_name: string;
         capacity: number;
         accessibility_notes: string | null;
+        latitude: number | null;
+        longitude: number | null;
       }>(
-        `SELECT id, name, code, category, campus_name, capacity, accessibility_notes
+        `SELECT id, name, code, category, campus_name, capacity, accessibility_notes,
+                latitude, longitude
          FROM venues WHERE tenant_id = $1 ORDER BY campus_name ASC, name ASC`,
         [p.tenantId]
       );
@@ -276,7 +282,9 @@ export class OrganisationController {
         category: v.category,
         campusName: v.campus_name,
         capacity: v.capacity,
-        accessibilityNotes: v.accessibility_notes
+        accessibilityNotes: v.accessibility_notes,
+        latitude: v.latitude,
+        longitude: v.longitude
       }));
     });
   }

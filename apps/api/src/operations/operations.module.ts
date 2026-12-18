@@ -28,6 +28,7 @@ import {
   CreateTransportScheduleSchema,
   DeployVolunteerToEventSchema,
   GroupRegistrationSchema,
+  isSafeguardingSensitiveDepartment,
   OfflineSyncBatchSchema,
   QrBadgeClaimsSchema,
   RecordAttendanceCheckinSchema,
@@ -35,11 +36,13 @@ import {
   UpdateTransportRunStatusSchema,
   VerifyVolunteerSchema,
   type BadgeCategory,
+  type DepartmentCode,
   type OfflineSyncMutationReceipt,
   type QrBadgeClaims
 } from '@convocationos/contracts';
 import {
   computePhoneBlindIndex,
+  generateOpaqueToken,
   signQrBadgeToken,
   verifyQrBadgeToken
 } from '@convocationos/crypto';
@@ -278,8 +281,9 @@ export class PublicPortalController {
       `INSERT INTO delegates (
         id, tenant_id, event_id, badge_code, full_name, phone_ciphertext, email, gender,
         branch_or_church, category, accreditation_status, requires_accommodation,
-        special_needs_note, registration_channel, group_batch_ref, phone_blind_index
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+        special_needs_note, registration_channel, group_batch_ref, phone_blind_index,
+        preferred_language
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
       [
         delegateId,
         params.tenantId,
@@ -296,7 +300,8 @@ export class PublicPortalController {
         params.item.specialNeedsNote ?? null,
         params.channel,
         params.groupBatchRef,
-        phoneBlindIndex
+        phoneBlindIndex,
+        params.item.preferredLanguage
       ]
     );
 
@@ -1384,6 +1389,7 @@ export class OperationsController {
     const p = req.principal!;
     const input = parseBody(CreateStandingVolunteerSchema, rawBody);
     const volunteerId = randomUUID();
+    const selfServiceToken = generateOpaqueToken(24);
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
       const orgRes = await client.query<{ wrapped_dek: string }>(
         'SELECT wrapped_dek FROM organisations WHERE id = $1',
@@ -1415,8 +1421,9 @@ export class OperationsController {
       await client.query(
         `INSERT INTO standing_volunteers (
           id, tenant_id, full_name, phone_ciphertext, email, home_branch_or_church,
-          primary_skill, preferred_department, verification_status, emergency_contact_ciphertext
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING', $9)`,
+          primary_skill, preferred_department, verification_status, emergency_contact_ciphertext,
+          self_service_token
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING', $9, $10)`,
         [
           volunteerId,
           p.tenantId,
@@ -1426,7 +1433,8 @@ export class OperationsController {
           input.homeBranchOrChurch,
           input.primarySkill,
           input.preferredDepartment,
-          emergencyCipher
+          emergencyCipher,
+          selfServiceToken
         ]
       );
 
@@ -1439,7 +1447,7 @@ export class OperationsController {
         targetId: volunteerId
       });
 
-      return { id: volunteerId, verificationStatus: 'PENDING', ...input };
+      return { id: volunteerId, verificationStatus: 'PENDING', selfServiceToken, ...input };
     });
   }
 
@@ -1450,6 +1458,7 @@ export class OperationsController {
       p.permissions.has('volunteer:manage') ||
       p.departments.includes('MEDICAL') ||
       p.departments.includes('SECURITY');
+    const canManageVolunteers = p.permissions.has('volunteer:manage');
 
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
       const orgRes = await client.query<{ wrapped_dek: string }>(
@@ -1469,10 +1478,17 @@ export class OperationsController {
         verification_status: string;
         verification_note: string | null;
         emergency_contact_ciphertext: string;
+        safeguarding_status: string;
+        safeguarding_reference: string | null;
+        safeguarding_cleared_until: string | null;
+        self_service_token: string | null;
       }>(
         `SELECT id, full_name, phone_ciphertext, email, home_branch_or_church,
                 primary_skill, preferred_department, verification_status,
-                verification_note, emergency_contact_ciphertext
+                verification_note, emergency_contact_ciphertext,
+                safeguarding_status, safeguarding_reference,
+                safeguarding_cleared_until::text AS safeguarding_cleared_until,
+                self_service_token
          FROM standing_volunteers WHERE tenant_id = $1 ORDER BY created_at DESC`,
         [p.tenantId]
       );
@@ -1494,6 +1510,10 @@ export class OperationsController {
         preferredDepartment: v.preferred_department,
         verificationStatus: v.verification_status,
         verificationNote: v.verification_note,
+        safeguardingStatus: v.safeguarding_status,
+        safeguardingReference: canManageVolunteers ? v.safeguarding_reference : null,
+        safeguardingClearedUntil: v.safeguarding_cleared_until,
+        selfServiceToken: canManageVolunteers ? v.self_service_token : null,
         emergencyContact: canViewEmergencyContact
           ? (JSON.parse(
               this.crypto.decryptField(v.emergency_contact_ciphertext, dek, {
@@ -1565,8 +1585,11 @@ export class OperationsController {
       const volRes = await client.query<{
         full_name: string;
         verification_status: string;
+        safeguarding_status: string;
+        safeguarding_cleared_until: string | null;
       }>(
-        `SELECT full_name, verification_status
+        `SELECT full_name, verification_status, safeguarding_status,
+                safeguarding_cleared_until::text AS safeguarding_cleared_until
          FROM standing_volunteers WHERE id = $1 AND tenant_id = $2`,
         [input.volunteerId, p.tenantId]
       );
@@ -1576,6 +1599,18 @@ export class OperationsController {
       }
       if (vol.verification_status !== 'VERIFIED') {
         throw new BadRequestException('Only VERIFIED standing volunteers can be deployed to an event');
+      }
+      if (isSafeguardingSensitiveDepartment(input.departmentCode as DepartmentCode)) {
+        const todayIso = new Date().toISOString().slice(0, 10);
+        const cleared =
+          vol.safeguarding_status === 'CLEARED' &&
+          vol.safeguarding_cleared_until !== null &&
+          vol.safeguarding_cleared_until >= todayIso;
+        if (!cleared) {
+          throw new BadRequestException(
+            `Department ${input.departmentCode} requires a current safeguarding clearance before deployment`
+          );
+        }
       }
 
       const nowSec = Math.floor(Date.now() / 1000);
@@ -2025,6 +2060,7 @@ export class OperationsController {
     const p = req.principal!;
     const input = parseBody(CreateTransportScheduleSchema, rawBody);
     const scheduleId = randomUUID();
+    const driverPingToken = generateOpaqueToken(24);
     return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
       await this.assertEventExists(client, p.tenantId, eventId);
       if (!(await this.isVenueLinkedToEvent(client, p.tenantId, eventId, input.destinationVenueId))) {
@@ -2033,8 +2069,9 @@ export class OperationsController {
       await client.query(
         `INSERT INTO transport_schedules (
           id, tenant_id, event_id, route_title, vehicle_plate_or_code, vehicle_type,
-          seat_capacity, origin_label, destination_venue_id, departure_at, driver_name, driver_phone
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          seat_capacity, origin_label, destination_venue_id, departure_at, driver_name, driver_phone,
+          driver_ping_token
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
         [
           scheduleId,
           p.tenantId,
@@ -2047,10 +2084,11 @@ export class OperationsController {
           input.destinationVenueId,
           input.departureAtIso,
           input.driverName,
-          input.driverPhone
+          input.driverPhone,
+          driverPingToken
         ]
       );
-      return { id: scheduleId, status: 'SCHEDULED', ...input };
+      return { id: scheduleId, status: 'SCHEDULED', driverPingToken, ...input };
     });
   }
 
