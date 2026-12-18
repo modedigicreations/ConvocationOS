@@ -105,6 +105,33 @@ export class RuntimeConfigService {
           'Production startup blocked: cryptographic keys and DB credentials must not use development defaults'
         );
       }
+      // Fail loudly on a misconfigured database URL instead of silently
+      // falling back to localhost (pg's default when the string is empty).
+      for (const [name, value] of [
+        ['DATABASE_ADMIN_URL', this.databaseAdminUrl],
+        ['DATABASE_APP_URL', this.databaseAppUrl]
+      ] as const) {
+        const v = value.trim();
+        if (v === '') {
+          throw new Error(
+            `Production startup blocked: ${name} is empty. Set it to your database connection string ` +
+              '(e.g. a Railway reference such as ${{Postgres.DATABASE_URL}}). The app does not fall back ' +
+              'to localhost in production.'
+          );
+        }
+        if (v.includes('${{')) {
+          throw new Error(
+            `Production startup blocked: ${name} contains an unresolved variable reference (${v}). ` +
+              'Check that the referenced service and variable name exist.'
+          );
+        }
+        if (/@(\[::1\]|::1|127\.0\.0\.1|localhost)(:|\/|$)/i.test(v)) {
+          throw new Error(
+            `Production startup blocked: ${name} points at localhost, which is never correct in ` +
+              'production. Point it at your managed database host.'
+          );
+        }
+      }
     }
   }
 }
@@ -121,8 +148,34 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleInit(): Promise<void> {
-    if (this.config.autoMigrate) {
-      await this.db.migrate(this.config.dbAppRolePassword);
+    if (!this.config.autoMigrate) {
+      return;
+    }
+    // Retry transient connection failures at boot: on platforms like Railway,
+    // private networking (and the database itself) can take a few seconds to
+    // become reachable after the container starts.
+    const maxAttempts = 10;
+    const delayMs = 2000;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        await this.db.migrate(this.config.dbAppRolePassword);
+        return;
+      } catch (error: unknown) {
+        const err = error as { code?: string; errors?: Array<{ code?: string }> } | null;
+        const code = err?.code ?? err?.errors?.[0]?.code;
+        const transient =
+          code === 'ECONNREFUSED' ||
+          code === 'ENOTFOUND' ||
+          code === 'ETIMEDOUT' ||
+          code === 'EAI_AGAIN';
+        if (!transient || attempt === maxAttempts) {
+          throw error;
+        }
+        process.stderr.write(
+          `DB not reachable yet (attempt ${attempt}/${maxAttempts}, ${code}); retrying in ${delayMs}ms\n`
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
     }
   }
 
