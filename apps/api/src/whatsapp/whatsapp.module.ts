@@ -13,11 +13,14 @@ import {
 } from '@nestjs/common';
 import {
   WhatsAppInboundSchema,
+  type DelegateLanguage,
   type WhatsAppIntent
 } from '@convocationos/contracts';
 import { computePhoneBlindIndex } from '@convocationos/crypto';
 import {
   composeWhatsAppReply,
+  estimateEtaMinutes,
+  haversineKm,
   normalizeNigerianMsisdn,
   parseWhatsAppCommand,
   SimulatedWhatsAppProvider,
@@ -51,8 +54,21 @@ function parseBody<T>(
 interface DelegateSummary {
   delegateId: string;
   fullName: string;
+  preferredLanguage: DelegateLanguage | null;
   accommodation: { roomLabel: string; venueName: string; status: string } | null;
-  nextBus: { routeTitle: string; departureAtIso: string; destinationVenue: string } | null;
+  nextBus:
+    | {
+        routeTitle: string;
+        departureAtIso: string;
+        destinationVenue: string;
+        destinationLatitude: number | null;
+        destinationLongitude: number | null;
+        lastLatitude: number | null;
+        lastLongitude: number | null;
+        lastSpeedKph: number | null;
+        lastPingAtIso: string | null;
+      }
+    | null;
 }
 
 interface ScheduleEntry {
@@ -154,12 +170,41 @@ export class WhatsAppController {
     const willLogLostItem =
       cmd.intent === 'LOST' && matched && cmd.argument.trim().length > 0;
 
+    // Derive a live ETA for the delegate's next bus from its latest GPS snapshot.
+    // Pings are simulated in tests; the geometry is identical for a real feed.
+    let nextBusCtx: WhatsAppReplyContext['nextBus'] = null;
+    if (summary?.nextBus) {
+      const b = summary.nextBus;
+      let liveEtaMinutes: number | null = null;
+      if (
+        b.lastLatitude !== null &&
+        b.lastLongitude !== null &&
+        b.destinationLatitude !== null &&
+        b.destinationLongitude !== null
+      ) {
+        const distanceKm = haversineKm(
+          b.lastLatitude,
+          b.lastLongitude,
+          b.destinationLatitude,
+          b.destinationLongitude
+        );
+        liveEtaMinutes = estimateEtaMinutes(distanceKm, b.lastSpeedKph ?? null);
+      }
+      nextBusCtx = {
+        routeTitle: b.routeTitle,
+        departureAtIso: b.departureAtIso,
+        destinationVenue: b.destinationVenue,
+        liveEtaMinutes
+      };
+    }
+
     const replyCtx: WhatsAppReplyContext = {
       eventName: resolved.event_name,
       keyword: cmd.keyword,
+      language: summary?.preferredLanguage ?? null,
       delegateFirstName: firstName,
       accommodation: summary?.accommodation ?? null,
-      nextBus: summary?.nextBus ?? null,
+      nextBus: nextBusCtx,
       upcomingSessions: sessions,
       lostItemReference: willLogLostItem ? 'LOGGED' : null
     };

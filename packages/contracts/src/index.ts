@@ -318,7 +318,10 @@ export const CreateVenueFacilitySchema = z.object({
   category: z.enum(VENUE_CATEGORIES),
   campusName: z.string().trim().min(2).max(120),
   capacity: z.number().int().min(1).max(2_000_000),
-  accessibilityNotes: z.string().trim().max(400).optional()
+  accessibilityNotes: z.string().trim().max(400).optional(),
+  // Optional geolocation powers live bus-ETA estimates to this venue.
+  latitude: z.number().min(-90).max(90).optional(),
+  longitude: z.number().min(-180).max(180).optional()
 });
 
 export type CreateVenueFacilityInput = z.infer<typeof CreateVenueFacilitySchema>;
@@ -459,6 +462,18 @@ export const QrBadgeClaimsSchema = z.object({
 
 export type QrBadgeClaims = z.infer<typeof QrBadgeClaimsSchema>;
 
+// Delegate communication language preference. Nigeria is multilingual; a
+// delegate's preferred language drives WhatsApp self-service replies.
+export const DELEGATE_LANGUAGES = ['EN', 'PCM', 'YO', 'IG', 'HA'] as const;
+export type DelegateLanguage = (typeof DELEGATE_LANGUAGES)[number];
+export const DELEGATE_LANGUAGE_LABELS: Record<DelegateLanguage, string> = {
+  EN: 'English',
+  PCM: 'Nigerian Pidgin',
+  YO: 'Yorùbá',
+  IG: 'Igbo',
+  HA: 'Hausa'
+};
+
 export const RegisterDelegateItemSchema = z.object({
   fullName: z.string().trim().min(2).max(120),
   phone: z.string().trim().min(6).max(32),
@@ -468,7 +483,8 @@ export const RegisterDelegateItemSchema = z.object({
   category: z.enum(['DELEGATE', 'VIP', 'SPECIAL_GUEST', 'CLERGY']).default('DELEGATE'),
   requiresAccommodation: z.boolean().default(false),
   specialNeedsNote: z.string().trim().max(300).optional(),
-  protocolSecurityNote: z.string().trim().max(400).optional()
+  protocolSecurityNote: z.string().trim().max(400).optional(),
+  preferredLanguage: z.enum(DELEGATE_LANGUAGES).default('EN')
 });
 
 export const GroupRegistrationSchema = z.object({
@@ -879,3 +895,223 @@ export interface OfflineSyncMutationReceipt {
   detail: string;
   serverProcessedAt: string;
 }
+
+// ============================================================================
+// Wave 2 — Child-Safety Safeguarding
+// ============================================================================
+
+/**
+ * Departments whose volunteers work with minors / vulnerable people and must
+ * therefore hold a current safeguarding clearance before deployment.
+ */
+export const SAFEGUARDING_SENSITIVE_DEPARTMENTS = [
+  'MEDICAL',
+  'WELFARE',
+  'SECURITY',
+  'PROTOCOL'
+] as const satisfies readonly DepartmentCode[];
+
+export function isSafeguardingSensitiveDepartment(dept: DepartmentCode): boolean {
+  return (SAFEGUARDING_SENSITIVE_DEPARTMENTS as readonly DepartmentCode[]).includes(dept);
+}
+
+export const SAFEGUARDING_STATUSES = [
+  'NOT_SUBMITTED',
+  'SUBMITTED',
+  'CLEARED',
+  'REJECTED',
+  'EXPIRED'
+] as const;
+export type SafeguardingStatus = (typeof SAFEGUARDING_STATUSES)[number];
+
+export const SAFEGUARDING_STATUS_LABELS: Record<SafeguardingStatus, string> = {
+  NOT_SUBMITTED: 'Not submitted',
+  SUBMITTED: 'Submitted — pending review',
+  CLEARED: 'Cleared',
+  REJECTED: 'Rejected',
+  EXPIRED: 'Expired'
+};
+
+export const SetVolunteerSafeguardingSchema = z.object({
+  safeguardingStatus: z.enum(SAFEGUARDING_STATUSES),
+  // Reference to the vetting record (e.g. police report / reference check id).
+  safeguardingReference: z.string().trim().max(120).optional(),
+  // Required when CLEARED: the date the clearance lapses.
+  clearedUntil: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+  note: z.string().trim().max(240).optional()
+});
+export type SetVolunteerSafeguardingInput = z.infer<typeof SetVolunteerSafeguardingSchema>;
+
+export const RELATIONSHIP_TO_MINOR = [
+  'PARENT',
+  'GUARDIAN',
+  'SIBLING',
+  'RELATIVE',
+  'CHAPERONE'
+] as const;
+export type RelationshipToMinor = (typeof RELATIONSHIP_TO_MINOR)[number];
+
+/** Link a minor delegate to a guardian delegate, proven by the guardian's signed QR. */
+export const EstablishGuardianshipSchema = z.object({
+  minorDelegateId: z.string().uuid(),
+  guardianQrToken: z.string().min(32).max(2048),
+  relationship: z.enum(RELATIONSHIP_TO_MINOR).default('GUARDIAN')
+});
+export type EstablishGuardianshipInput = z.infer<typeof EstablishGuardianshipSchema>;
+
+export const MINOR_MOVEMENT_DIRECTIONS = ['IN', 'OUT'] as const;
+export type MinorMovementDirection = (typeof MINOR_MOVEMENT_DIRECTIONS)[number];
+
+/**
+ * Record a guarded minor check-in/out. BOTH the minor's badge QR and the
+ * guardian's badge QR must be presented; the guardian's badge must match the
+ * guardianship on file for that minor.
+ */
+export const RecordMinorMovementSchema = z.object({
+  minorQrToken: z.string().min(32).max(2048),
+  guardianQrToken: z.string().min(32).max(2048),
+  direction: z.enum(MINOR_MOVEMENT_DIRECTIONS),
+  venueId: z.string().uuid(),
+  note: z.string().trim().max(240).optional()
+});
+export type RecordMinorMovementInput = z.infer<typeof RecordMinorMovementSchema>;
+
+// ============================================================================
+// Wave 2 — Vendor / Stall Accreditation & Allocation
+// ============================================================================
+
+export const VENDOR_CATEGORIES = [
+  'FOOD_AND_DRINK',
+  'BOOKS_AND_MEDIA',
+  'APPAREL',
+  'CRAFTS',
+  'SERVICES',
+  'OTHER'
+] as const;
+export type VendorCategory = (typeof VENDOR_CATEGORIES)[number];
+
+export const VENDOR_ACCREDITATION_STATUSES = [
+  'PENDING',
+  'ACCREDITED',
+  'SUSPENDED',
+  'REJECTED'
+] as const;
+export type VendorAccreditationStatus = (typeof VENDOR_ACCREDITATION_STATUSES)[number];
+
+export const CreateEventVendorSchema = z.object({
+  businessName: z.string().trim().min(2).max(140),
+  contactName: z.string().trim().min(2).max(120),
+  contactPhone: z.string().trim().min(6).max(32),
+  category: z.enum(VENDOR_CATEGORIES).default('OTHER'),
+  // Commission the organisation takes, in basis points (100 bps = 1%).
+  commissionRateBps: z.number().int().min(0).max(10_000).default(0)
+});
+export type CreateEventVendorInput = z.infer<typeof CreateEventVendorSchema>;
+
+export const AccreditVendorSchema = z.object({
+  accreditationStatus: z.enum(VENDOR_ACCREDITATION_STATUSES),
+  stallLabel: z.string().trim().max(60).optional(),
+  // Venue the stall is allocated to; must be linked to the event.
+  allocatedVenueId: z.string().uuid().optional()
+});
+export type AccreditVendorInput = z.infer<typeof AccreditVendorSchema>;
+
+export const RecordVendorCommissionSchema = z.object({
+  periodLabel: z.string().trim().min(1).max(60),
+  grossAmountMinor: z.number().int().min(0).max(1_000_000_000_000),
+  note: z.string().trim().max(200).optional()
+});
+export type RecordVendorCommissionInput = z.infer<typeof RecordVendorCommissionSchema>;
+
+// ============================================================================
+// Wave 2 — Live Bus GPS Tracking & Delegate ETA
+// ============================================================================
+
+/** Unauthenticated driver location ping, authorised solely by the run's driver token. */
+export const RecordDriverPingSchema = z.object({
+  driverToken: z.string().min(16).max(128),
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+  speedKph: z.number().min(0).max(300).optional()
+});
+export type RecordDriverPingInput = z.infer<typeof RecordDriverPingSchema>;
+
+export interface TransportLiveRun {
+  scheduleId: string;
+  routeTitle: string;
+  vehiclePlateOrCode: string;
+  status: string;
+  destinationVenueName: string;
+  destinationLatitude: number | null;
+  destinationLongitude: number | null;
+  lastLatitude: number | null;
+  lastLongitude: number | null;
+  lastSpeedKph: number | null;
+  lastPingAtIso: string | null;
+  pingAgeSeconds: number | null;
+  distanceKm: number | null;
+  etaMinutes: number | null;
+}
+
+// ============================================================================
+// Wave 2 — Volunteer Self-Service (shift swaps, availability, recognition)
+// ============================================================================
+
+export const RecordVolunteerAvailabilitySchema = z.object({
+  unavailableFromIso: z.string().datetime(),
+  unavailableToIso: z.string().datetime(),
+  note: z.string().trim().max(200).optional()
+});
+export type RecordVolunteerAvailabilityInput = z.infer<typeof RecordVolunteerAvailabilitySchema>;
+
+export const CreateShiftSwapRequestSchema = z.object({
+  shiftId: z.string().uuid(),
+  reason: z.string().trim().max(240).optional()
+});
+export type CreateShiftSwapRequestInput = z.infer<typeof CreateShiftSwapRequestSchema>;
+
+export const SHIFT_SWAP_RESOLUTIONS = ['APPROVED', 'DECLINED'] as const;
+export type ShiftSwapResolution = (typeof SHIFT_SWAP_RESOLUTIONS)[number];
+
+export const ResolveShiftSwapRequestSchema = z.object({
+  resolution: z.enum(SHIFT_SWAP_RESOLUTIONS),
+  resolutionNote: z.string().trim().max(240).optional()
+});
+export type ResolveShiftSwapRequestInput = z.infer<typeof ResolveShiftSwapRequestSchema>;
+
+export const AwardRecognitionPointsSchema = z.object({
+  points: z.number().int().min(1).max(1000),
+  reason: z.string().trim().max(200).optional()
+});
+export type AwardRecognitionPointsInput = z.infer<typeof AwardRecognitionPointsSchema>;
+
+/**
+ * Unauthenticated volunteer self-service requests. The opaque per-volunteer
+ * self-service token is the sole credential; tenant/scoping is enforced inside
+ * the SECURITY DEFINER functions the endpoints call.
+ */
+const SelfServiceTokenField = z.string().trim().min(16).max(128);
+
+export const VolunteerSelfDashboardSchema = z.object({
+  token: SelfServiceTokenField
+});
+export type VolunteerSelfDashboardInput = z.infer<typeof VolunteerSelfDashboardSchema>;
+
+export const VolunteerSelfAvailabilitySchema = z.object({
+  token: SelfServiceTokenField,
+  eventId: z.string().uuid(),
+  unavailableFromIso: z.string().datetime(),
+  unavailableToIso: z.string().datetime(),
+  note: z.string().trim().max(200).optional()
+});
+export type VolunteerSelfAvailabilityInput = z.infer<typeof VolunteerSelfAvailabilitySchema>;
+
+export const VolunteerSelfShiftSwapSchema = z.object({
+  token: SelfServiceTokenField,
+  shiftId: z.string().uuid(),
+  reason: z.string().trim().max(240).optional()
+});
+export type VolunteerSelfShiftSwapInput = z.infer<typeof VolunteerSelfShiftSwapSchema>;
