@@ -13,7 +13,11 @@
     "test": "npm run test --workspaces --if-present",
     "test:security": "node --test tests/security/*.test.mjs",
     "dev:api": "npm run start --workspace=@convocationos/api",
-    "dev:web": "npm run dev --workspace=@convocationos/web"
+    "dev:web": "npm run dev --workspace=@convocationos/web",
+    "db:up": "docker compose up -d db",
+    "db:down": "docker compose down",
+    "db:reset": "docker compose down -v && docker compose up -d db",
+    "seed:superadmin": "node scripts/seed-superadmin.mjs"
   },
   "engines": {
     "node": ">=20.0.0",

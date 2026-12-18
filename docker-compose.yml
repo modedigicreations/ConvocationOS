@@ -1,0 +1,32 @@
+# Local development Postgres for ConvocationOS.
+#
+#   docker compose up -d db      # start Postgres on 127.0.0.1:5432
+#   docker compose down          # stop (keeps the named volume)
+#   docker compose down -v       # stop and delete all data
+#
+# The API (apps/api) connects as the postgres superuser to run migrations and
+# provision the NOBYPASSRLS `convocation_app` role on first boot, then uses that
+# role for all runtime queries. Set DATABASE_ADMIN_URL / DATABASE_APP_URL in your
+# .env to point here (see .env.example).
+services:
+  db:
+    image: postgres:16
+    container_name: convocationos-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      # Override with a strong value in your own .env; must match DATABASE_ADMIN_URL.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_strong_db_password}
+      POSTGRES_DB: convocationos
+    ports:
+      - '127.0.0.1:5432:5432'
+    volumes:
+      - convocationos_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d convocationos']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  convocationos_pgdata:

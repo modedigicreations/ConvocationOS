@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import Image from 'next/image';
 import Link from 'next/link';
 import { MarketingShell } from '../components/marketing/MarketingShell';
 import { siteConfig } from '../lib/siteConfig';
@@ -60,6 +61,24 @@ const FEATURES: Array<{ icon: string; title: string; body: string }> = [
   }
 ];
 
+const SHOWCASE: Array<{ src: string; alt: string; caption: string }> = [
+  {
+    src: '/landing/congregation.jpg',
+    alt: 'A large congregation gathered with hands raised at an indoor convention',
+    caption: 'Keep Command’s eyes on every venue as crowds build.'
+  },
+  {
+    src: '/landing/volunteers.jpg',
+    alt: 'A team of volunteers in coordinated shirts collaborating at an event',
+    caption: 'Deploy vetted volunteers to the right departments and shifts.'
+  },
+  {
+    src: '/landing/logistics.jpg',
+    alt: 'Coaches and transport lined up ready to move delegates',
+    caption: 'Plan fleets and share live bus ETAs with delegates.'
+  }
+];
+
 const SECURITY: Array<{ title: string; body: string }> = [
   {
     title: 'Per-tenant data isolation',
@@ -93,20 +112,35 @@ export default function LandingPage() {
       {/* Hero */}
       <section className={styles.hero}>
         <div className={styles.heroInner}>
-          <p className={styles.eyebrow}>Operations &amp; command platform</p>
-          <h1 className={styles.heroTitle}>{siteConfig.tagline}</h1>
-          <p className={styles.heroSub}>
-            {siteConfig.productName} helps teams run large, multi-venue religious conventions —
-            crowd-safety, delegates, volunteers, accommodation, transport, welfare and executive
-            accountability — in one offline-first workspace built for the field.
-          </p>
-          <div className={styles.heroCtas}>
-            <Link href="/console" className={styles.btnPrimary}>
-              Open the console
-            </Link>
-            <Link href="/#features" className={styles.btnGhost}>
-              Explore features
-            </Link>
+          <div className={styles.heroGrid}>
+            <div className={styles.heroCopy}>
+              <p className={styles.eyebrow}>Operations &amp; command platform</p>
+              <h1 className={styles.heroTitle}>{siteConfig.tagline}</h1>
+              <p className={styles.heroSub}>
+                {siteConfig.productName} helps teams run large, multi-venue religious conventions —
+                crowd-safety, delegates, volunteers, accommodation, transport, welfare and executive
+                accountability — in one offline-first workspace built for the field.
+              </p>
+              <div className={styles.heroCtas}>
+                <Link href="/console" className={styles.btnPrimary}>
+                  Open the console
+                </Link>
+                <Link href="/#features" className={styles.btnGhost}>
+                  Explore features
+                </Link>
+              </div>
+            </div>
+            <div className={styles.heroMedia}>
+              <Image
+                src="/landing/hero-crowd.jpg"
+                alt="A packed convention auditorium seen from the stage"
+                width={1400}
+                height={933}
+                priority
+                sizes="(max-width: 900px) 100vw, 44rem"
+                className={styles.heroImage}
+              />
+            </div>
           </div>
           <div className={styles.trustBar}>
             <span>📶 Offline-first PWA</span>
@@ -134,6 +168,31 @@ export default function LandingPage() {
               <h3>{f.title}</h3>
               <p>{f.body}</p>
             </article>
+          ))}
+        </div>
+      </section>
+
+      {/* Showcase */}
+      <section className={styles.section} id="showcase">
+        <p className={styles.eyebrow}>In the field</p>
+        <h2 className={styles.sectionTitle}>Built for the room, not just the dashboard</h2>
+        <p className={styles.sectionLead}>
+          From the stands to the car park, {siteConfig.productName} gives every team the same
+          live picture of what is happening on the ground.
+        </p>
+        <div className={styles.showcaseGrid}>
+          {SHOWCASE.map((item) => (
+            <figure key={item.src} className={styles.showcaseCard}>
+              <Image
+                src={item.src}
+                alt={item.alt}
+                width={1400}
+                height={933}
+                sizes="(max-width: 700px) 100vw, (max-width: 1100px) 50vw, 23rem"
+                className={styles.showcaseImage}
+              />
+              <figcaption>{item.caption}</figcaption>
+            </figure>
           ))}
         </div>
       </section>

@@ -111,6 +111,26 @@ body {
   text-align: center;
 }
 
+.app-footer a {
+  color: var(--accent-strong);
+}
+
+/* Back-to-home link on the pre-login screen */
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-block-end: 1rem;
+  color: var(--ink-muted);
+  text-decoration: none;
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.back-link:hover {
+  color: var(--accent-strong);
+}
+
 /* Badges & Status Pills (Non-color text + icon shape cues) */
 .pill {
   display: inline-flex;

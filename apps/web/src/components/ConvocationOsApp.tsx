@@ -1281,6 +1281,9 @@ export function ConvocationOsApp() {
           </section>
         ) : !session ? (
           <section className="card" style={{ maxInlineSize: '42rem', marginInline: 'auto' }}>
+            <a href="/" className="back-link">
+              <span aria-hidden="true">←</span> Back to home
+            </a>
             <h1 id="main-heading" tabIndex={-1}>
               ConvocationOS Permanent Organisational Account
             </h1>
@@ -5067,8 +5070,8 @@ export function ConvocationOsApp() {
       </main>
 
       <footer className="app-footer">
-        ConvocationOS — Offline-First Ed25519 QR Verification, Department-Isolated PostgreSQL FORCE
-        RLS, and Privacy-Preserving Executive Accountability
+        © {new Date().getFullYear()} ConvocationOS · Operated by Mode Digital Creations ·{' '}
+        <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a>
       </footer>
 
       {/* Native <dialog> 1: Single-Use Step-Up MFA Challenge (no role="dialog" or aria-modal per `dialog` guide) */}

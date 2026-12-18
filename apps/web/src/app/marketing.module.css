@@ -158,6 +158,36 @@
   padding: clamp(3rem, 7vw, 6rem) 1.5rem;
 }
 
+.heroGrid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: clamp(2rem, 5vw, 3.5rem);
+  align-items: center;
+}
+
+@media (min-width: 900px) {
+  .heroGrid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  }
+}
+
+.heroCopy {
+  min-inline-size: 0;
+}
+
+.heroMedia {
+  min-inline-size: 0;
+}
+
+.heroImage {
+  inline-size: 100%;
+  block-size: auto;
+  border-radius: 1.1rem;
+  border: 1px solid var(--border);
+  box-shadow: 0 1.5rem 3rem -1.5rem rgba(15, 23, 42, 0.45);
+  object-fit: cover;
+}
+
 .heroTitle {
   font-size: clamp(2.2rem, 5.5vw, 3.6rem);
   line-height: 1.05;
@@ -177,13 +207,13 @@
   display: flex;
   flex-wrap: wrap;
   gap: 0.75rem;
-  margin-block-end: 2.5rem;
 }
 
 .trustBar {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem 1.5rem;
+  margin-block-start: clamp(2rem, 5vw, 3rem);
   padding-block-start: 1.5rem;
   border-block-start: 1px solid color-mix(in srgb, var(--border-strong) 40%, transparent);
   color: var(--ink-muted);
@@ -232,6 +262,35 @@
   margin: 0;
   color: var(--ink-muted);
   font-size: 0.95rem;
+}
+
+/* ---- Showcase gallery ---- */
+.showcaseGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: 1rem;
+}
+
+.showcaseCard {
+  margin: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.9rem;
+  overflow: hidden;
+}
+
+.showcaseImage {
+  inline-size: 100%;
+  block-size: 14rem;
+  object-fit: cover;
+  display: block;
+}
+
+.showcaseCard figcaption {
+  padding: 1rem 1.1rem;
+  color: var(--ink-muted);
+  font-size: 0.95rem;
+  font-weight: 600;
 }
 
 /* ---- Security panel ---- */
