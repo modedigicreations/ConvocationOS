@@ -134,6 +134,41 @@ export class PublicPortalController {
     };
   }
 
+  @Get('events')
+  async listOpenEvents(@Req() req: AuthenticatedRequest) {
+    const ip = req.ip ?? req.socket?.remoteAddress ?? 'local';
+    this.rateLimiter.enforce(`portal-list:${ip}`, 60, 60_000);
+    const rows = await this.database.db.withPreAuthQuery(async (client) => {
+      const res = await client.query<{
+        org_name: string;
+        org_slug: string;
+        portal_tagline: string;
+        primary_color_hex: string;
+        event_name: string;
+        event_slug: string;
+        theme: string | null;
+        start_date: string;
+        end_date: string;
+        expected_attendance: number;
+      }>('SELECT * FROM list_public_portal_events()');
+      return res.rows;
+    });
+    return rows.map((r) => ({
+      organisationName: r.org_name,
+      organisationSlug: r.org_slug,
+      portalTagline: r.portal_tagline,
+      primaryColorHex: r.primary_color_hex,
+      event: {
+        name: r.event_name,
+        slug: r.event_slug,
+        theme: r.theme,
+        startDate: r.start_date,
+        endDate: r.end_date,
+        expectedAttendance: r.expected_attendance
+      }
+    }));
+  }
+
   @Post(':orgSlug/:eventSlug/register')
   async registerIndividual(
     @Param('orgSlug') orgSlug: string,
