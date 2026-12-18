@@ -1,5 +1,5 @@
-const CACHE_NAME = 'convocationos-shell-v1';
-const PRECACHE_URLS = ['/', '/manifest.webmanifest', '/icon.svg'];
+const CACHE_NAME = 'convocationos-shell-v2';
+const PRECACHE_URLS = ['/', '/console', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -53,7 +53,14 @@ self.addEventListener('fetch', (event) => {
           caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
           return res;
         })
-        .catch(() => caches.match(request).then((cached) => cached || caches.match('/')))
+        .catch(() =>
+          caches.match(request).then((cached) => {
+            if (cached) return cached;
+            // Cold offline launch: serve the console shell for app routes, else the landing page.
+            const fallback = url.pathname.startsWith('/console') ? '/console' : '/';
+            return caches.match(fallback);
+          })
+        )
     );
   }
 });

@@ -6,7 +6,7 @@ export default function manifest(): MetadataRoute.Manifest {
     short_name: 'ConvocationOS',
     description:
       'Offline-first operations management platform for large religious gatherings, multi-venue conventions, department workspaces, and executive accountability.',
-    start_url: '/',
+    start_url: '/console',
     display: 'standalone',
     background_color: '#f8fafc',
     theme_color: '#0f766e',
