@@ -71,6 +71,7 @@ const DEV_DEFAULT_DB_PW = 'change_me_strong_db_password';
 @Injectable()
 export class RuntimeConfigService {
   readonly port = Number(process.env.PORT ?? 4300);
+  readonly host = process.env.HOST ?? '0.0.0.0';
   readonly webOrigin = process.env.WEB_ORIGIN ?? 'http://127.0.0.1:3300';
   readonly databaseAdminUrl =
     process.env.DATABASE_ADMIN_URL ?? 'postgresql://postgres@127.0.0.1:5432/convocationos';

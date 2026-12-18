@@ -42,6 +42,8 @@ const isDirectEntry =
 if (isDirectEntry) {
   const app = await createConvocationApiApp();
   const config = app.get(RuntimeConfigService);
-  await app.listen(config.port, '127.0.0.1');
-  process.stdout.write(`ConvocationOS API listening on http://127.0.0.1:${config.port}\n`);
+  // Bind 0.0.0.0 so container platforms (Railway, Fly, Render, Docker) can route
+  // to the service. Override with HOST for a stricter local bind if desired.
+  await app.listen(config.port, config.host);
+  process.stdout.write(`ConvocationOS API listening on http://${config.host}:${config.port}\n`);
 }
