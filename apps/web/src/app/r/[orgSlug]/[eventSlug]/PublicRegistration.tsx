@@ -248,6 +248,9 @@ export function PublicRegistration({
         className="card"
         style={{ maxInlineSize: '56rem', marginInline: 'auto', borderTop: `6px solid ${accent}` }}
       >
+        <a href="/" className="back-link">
+          <span aria-hidden="true">←</span> Home
+        </a>
         <header style={{ marginBlockEnd: '1rem' }}>
           <p className="field-hint" style={{ margin: 0 }}>
             {info.organisationName}
