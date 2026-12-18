@@ -322,6 +322,8 @@ button.btn-danger {
 /* Single-Row Scrollable Accessible Tabs (styled from aria-selected,Forced-Colors-safe border underline) */
 .tablist-scroller {
   display: flex;
+  flex-wrap: wrap;
+  row-gap: 0.25rem;
   overflow-x: auto;
   scroll-snap-type: inline proximity;
   border-block-end: 1px solid var(--border);
