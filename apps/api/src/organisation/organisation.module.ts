@@ -22,6 +22,7 @@ import {
   CreateSopProcedureSchema,
   CreateVenueFacilitySchema,
   DuplicateEventSchema,
+  SetEventRegistrationSchema,
   TopUpCommsCreditsSchema,
   UpdatePortalBrandingSchema
 } from '@convocationos/contracts';
@@ -525,6 +526,51 @@ export class OrganisationController {
         publicRegistrationOpen: input.publicRegistrationOpen,
         badgePublicKeySpki: keypair.publicKeySpkiBase64,
         whatsappKeyword
+      };
+    });
+  }
+
+  @Patch('events/:eventId/registration')
+  async setEventRegistration(
+    @Param('eventId') eventId: string,
+    @Body() rawBody: unknown,
+    @Req() req: AuthenticatedRequest
+  ) {
+    const p = req.principal!;
+    const input = parseBody(SetEventRegistrationSchema, rawBody);
+    return this.database.db.withWorkspaceContext(req.dbContext!, async (client) => {
+      const upd = await client.query<{
+        id: string;
+        name: string;
+        slug: string;
+        public_registration_open: boolean;
+      }>(
+        `UPDATE events SET public_registration_open = $1
+         WHERE id = $2 AND tenant_id = $3
+         RETURNING id, name, slug, public_registration_open`,
+        [input.open, eventId, p.tenantId]
+      );
+      if ((upd.rowCount ?? 0) === 0) {
+        throw new NotFoundException('Event not found');
+      }
+      const row = upd.rows[0]!;
+
+      await this.audit.append(client, {
+        tenantId: p.tenantId,
+        actorUserId: p.userId,
+        action: input.open
+          ? 'EVENT_PUBLIC_REGISTRATION_OPENED'
+          : 'EVENT_PUBLIC_REGISTRATION_CLOSED',
+        targetType: 'event',
+        targetId: eventId,
+        metadata: { slug: row.slug }
+      });
+
+      return {
+        id: row.id,
+        name: row.name,
+        slug: row.slug,
+        publicRegistrationOpen: row.public_registration_open
       };
     });
   }

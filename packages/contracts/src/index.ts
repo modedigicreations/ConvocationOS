@@ -394,6 +394,12 @@ export const CreateEventSchema = z
 
 export type CreateEventInput = z.infer<typeof CreateEventSchema>;
 
+export const SetEventRegistrationSchema = z.object({
+  open: z.boolean()
+});
+
+export type SetEventRegistrationInput = z.infer<typeof SetEventRegistrationSchema>;
+
 export const CreateEventSessionSchema = z
   .object({
     title: z.string().trim().min(2).max(160),
