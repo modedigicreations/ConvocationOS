@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { QrImage } from './QrImage';
 import {
   CROWD_DENSITY_BAND_LABELS,
   DEPARTMENT_CODES,
@@ -493,6 +494,7 @@ export function ConvocationOsApp() {
   // Public Branded Portal state
   const [portalOrgSlug, setPortalOrgSlug] = useState<string>('grace-convocation');
   const [portalEventSlug, setPortalEventSlug] = useState<string>('holy-convocation-2026');
+  const [appOrigin, setAppOrigin] = useState<string>('');
   const [portalInfo, setPortalInfo] = useState<{
     organisationName: string;
     portalTagline: string;
@@ -538,6 +540,7 @@ export function ConvocationOsApp() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     setBrowserOnline(navigator.onLine);
+    setAppOrigin(window.location.origin);
     const onOnline = () => setBrowserOnline(true);
     const onOffline = () => setBrowserOnline(false);
     window.addEventListener('online', onOnline);
@@ -1070,6 +1073,54 @@ export function ConvocationOsApp() {
                   <strong>{portalInfo.portalTagline}</strong> ({portalInfo.event.startDate} to{' '}
                   {portalInfo.event.endDate})
                 </p>
+
+                <div
+                  className="card"
+                  style={{
+                    marginBlock: '1rem',
+                    display: 'flex',
+                    gap: '1rem',
+                    alignItems: 'center',
+                    flexWrap: 'wrap'
+                  }}
+                >
+                  <QrImage
+                    value={`${appOrigin}/r/${portalOrgSlug}/${portalEventSlug}`}
+                    size={120}
+                    alt="QR code linking to the public registration page"
+                  />
+                  <div style={{ minInlineSize: '18rem', flex: 1 }}>
+                    <h3 style={{ marginBlockStart: 0 }}>Share this registration link</h3>
+                    <p className="field-hint">
+                      Send this to delegates or print the QR on a flyer. Anyone can self-register —
+                      no login or dashboard access needed.
+                    </p>
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: '0.5rem',
+                        flexWrap: 'wrap',
+                        alignItems: 'center'
+                      }}
+                    >
+                      <code style={{ wordBreak: 'break-all' }}>
+                        {appOrigin}/r/{portalOrgSlug}/{portalEventSlug}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const link = `${appOrigin}/r/${portalOrgSlug}/${portalEventSlug}`;
+                          void navigator.clipboard
+                            ?.writeText(link)
+                            .then(() => setStatusMessage('Registration link copied to clipboard'))
+                            .catch(() => setErrorMessage('Could not copy link'));
+                        }}
+                      >
+                        Copy link
+                      </button>
+                    </div>
+                  </div>
+                </div>
 
                 <div className="grid-2">
                   <form
