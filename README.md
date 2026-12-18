@@ -23,3 +23,45 @@ npm run typecheck
 npm run test
 npm run test:security
 ```
+
+## Local development: database & super-admin
+
+ConvocationOS needs a PostgreSQL 16 database. The API auto-runs migrations and
+provisions the `convocation_app` (`NOBYPASSRLS`) runtime role on boot, so you
+only need to supply an **existing** database reachable by a superuser URL.
+
+1. **Configure environment.** Copy `.env.example` to `.env` and fill in the
+   generated secrets (the file documents the `openssl rand` commands). At
+   minimum set `POSTGRES_PASSWORD`, `DATABASE_ADMIN_URL`, `DATABASE_APP_URL`,
+   `DB_APP_ROLE_PASSWORD`, `CONVOCATION_MASTER_KEK_HEX`, `CONVOCATION_JWT_SECRET`
+   and `CONVOCATION_AUDIT_HMAC_HEX`.
+
+2. **Start PostgreSQL** (Docker Compose — reads `POSTGRES_PASSWORD` from `.env`):
+
+   ```bash
+   npm run db:up
+   ```
+
+   This runs `postgres:16` on `127.0.0.1:5432` with database `convocationos`
+   and a persistent named volume. Use `npm run db:down` to stop it and
+   `npm run db:reset` to wipe the volume and start fresh. (Any PostgreSQL 16
+   cluster works — Compose is just the convenient default.)
+
+3. **Boot the API**, which migrates on startup:
+
+   ```bash
+   npm run dev:api
+   ```
+
+4. **Seed the super-admin organisation** (idempotent — safe to re-run):
+
+   ```bash
+   SEED_ADMIN_PASSWORD='<a-strong-12+-char-password>' npm run seed:superadmin
+   ```
+
+   Defaults seed owner `info@modedigitalcreations.ng` into the
+   `mode-digital-creations` organisation. Override via `SEED_ADMIN_EMAIL`,
+   `SEED_ADMIN_FULLNAME`, `SEED_ORG_NAME`, `SEED_ORG_SLUG`. The script logs in
+   first and only bootstraps if the account does not yet exist; it never prints
+   the password. Sign in at `/console` with the email, password and
+   organisation slug.
