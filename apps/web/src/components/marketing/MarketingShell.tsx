@@ -22,6 +22,9 @@ export function MarketingShell({ children }: { children: ReactNode }) {
               <Link href="/#security" className={styles.navLink}>
                 Security
               </Link>
+              <Link href="/register" className={styles.navLink}>
+                Register
+              </Link>
               <Link href="/privacy" className={styles.navLink}>
                 Privacy
               </Link>

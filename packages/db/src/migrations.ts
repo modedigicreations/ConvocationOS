@@ -911,6 +911,41 @@ export async function runMigrations(
         LIMIT 1;
       $$;
 
+      CREATE OR REPLACE FUNCTION list_public_portal_events()
+      RETURNS TABLE (
+        org_name text,
+        org_slug text,
+        portal_tagline text,
+        primary_color_hex text,
+        event_name text,
+        event_slug text,
+        theme text,
+        start_date text,
+        end_date text,
+        expected_attendance integer
+      )
+      LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
+        SELECT
+          o.name AS org_name,
+          o.slug AS org_slug,
+          o.portal_tagline,
+          o.primary_color_hex,
+          e.name AS event_name,
+          e.slug AS event_slug,
+          e.theme,
+          e.start_date::text,
+          e.end_date::text,
+          e.expected_attendance
+        FROM organisations o
+        JOIN events e ON e.tenant_id = o.id
+        WHERE o.custom_portal_enabled = true
+          AND e.public_registration_open = true
+          AND e.status = 'ACTIVE'
+          AND e.end_date >= current_date
+        ORDER BY e.start_date ASC
+        LIMIT 200;
+      $$;
+
       CREATE OR REPLACE FUNCTION acquire_audit_chain_head(p_tenant_id uuid)
       RETURNS TABLE (next_seq bigint, prev_hash text)
       LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$

@@ -122,11 +122,11 @@ export default function LandingPage() {
                 accountability — in one offline-first workspace built for the field.
               </p>
               <div className={styles.heroCtas}>
-                <Link href="/console" className={styles.btnPrimary}>
-                  Open the console
+                <Link href="/register" className={styles.btnPrimary}>
+                  Register for an event
                 </Link>
-                <Link href="/#features" className={styles.btnGhost}>
-                  Explore features
+                <Link href="/console" className={styles.btnGhost}>
+                  Open the console
                 </Link>
               </div>
             </div>
